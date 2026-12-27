@@ -1,14 +1,17 @@
 //! `rattle-arm64 CRATE OUTPUT FILE..` makes a Windows executable for ARM64 from the MIR files of a crate and
 //! of all that it uses.
+//!
+//! Without arguments, it reads the crate's name, a line's end and those files' bytes from the standard input, and
+//! writes the executable to the standard output. That needs nothing that the compiler's interpreter lacks.
 
 #![targets("x86_64-linux")]
 
 use codegen::Unit;
+use std::io::{Read, Write};
 
 /// Each unit in a file comes after its size, in eight bytes.
-fn read_units(path: &str, units: &mut Vec<Unit>) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {}", path, error))?;
-    let mut rest = bytes.as_slice();
+fn read_units(path: &str, bytes: &[u8], units: &mut Vec<Unit>) -> Result<(), String> {
+    let mut rest = bytes;
     while !rest.is_empty() {
         let Some((size, after)) = rest.split_first_chunk::<8>() else {
             return Err(format!("{} ends early", path));
@@ -27,14 +30,29 @@ fn read_units(path: &str, units: &mut Vec<Unit>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_as_filter() -> Result<(), String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).map_err(|error| format!("the input: {}", error))?;
+    let Some(end) = bytes.iter().position(|it| *it == b'\n') else { return Err(String::from("the input has no name")) };
+    let name = String::from_utf8_lossy(&bytes[..end]);
+    let mut units = Vec::new();
+    read_units("the input", &bytes[end + 1..], &mut units)?;
+    let made = program::build(&units, &name)?;
+    std::io::stdout().write_all(&made).map_err(|error| format!("the output: {}", error))
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_as_filter();
+    }
     if args.len() < 3 {
         return Err(String::from("usage: rattle-arm64 CRATE OUTPUT FILE.."));
     }
     let mut units = Vec::new();
     for path in &args[2..] {
-        read_units(path.as_str(), &mut units)?;
+        let bytes = std::fs::read(path.as_str()).map_err(|error| format!("{}: {}", path, error))?;
+        read_units(path.as_str(), &bytes, &mut units)?;
     }
     let bytes = program::build(&units, args[0].as_str())?;
     println!("{} bytes", bytes.len());

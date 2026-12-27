@@ -5,20 +5,22 @@ param(
     [Parameter(Mandatory)][string]$Compiler,
     # Names from native/tests/backend, without .rt.
     [string[]]$Only,
-    # A rattle-arm64 to test. Without it, one is built.
+    # A rattle-arm64 to test. Without it, there is one that BuildNative.ps1 makes from the sources.
     [string]$BackEnd
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/Tools.ps1"
+. "$PSScriptRoot/native/Library.ps1"
+. "$PSScriptRoot/native/First.ps1"
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $tests = "$PSScriptRoot/native/tests/backend"
 $root = "$PSScriptRoot/build/native/backend-tests"
 $codegen = 'compiler/backend/codegen'
 
 function Build-Test([string]$Name, [string[]]$Crate = @()) {
-    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -Crate $Crate -Directory "$root/$Name" 6>"$root/$Name.log"
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -BackEnd $BackEnd -Crate $Crate -Directory "$root/$Name" 6>"$root/$Name.log"
     $built.Executable
 }
 
@@ -99,7 +101,7 @@ function Test-Program([string]$Name) {
         $source = $source.Replace('4000 => a, // ARMS', $arms)
     }
     [IO.File]::WriteAllText("$folder/$Name.rt", $source)
-    $built = & "$PSScriptRoot/BuildNative.ps1" "$folder/$Name.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) -Directory "$root/$Name" 6>"$root/$Name.log"
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$folder/$Name.rt" -Compiler $Compiler -BackEnd $BackEnd -Directory "$root/$Name" 6>"$root/$Name.log"
     $said = ((& $built.Executable 2>"$root/$Name.err") -join "`n") + "`n"
     if ($LASTEXITCODE -ne 0) { throw "It returned ${LASTEXITCODE}: $([IO.File]::ReadAllText("$root/$Name.err"))" }
     $wanted = [IO.File]::ReadAllText("$tests/$Name.txt").Replace("`r", '')
@@ -113,7 +115,7 @@ function Test-Program([string]$Name) {
 
 # Builds a program with rattle-arm64, and returns what BuildNative.ps1 does.
 function Build-Program([string]$Name) {
-    & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) -Directory "$root/$Name" 6>"$root/$Name.log"
+    & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -BackEnd $BackEnd -Directory "$root/$Name" 6>"$root/$Name.log"
 }
 
 # A program that needs what the back end lacks doesn't build, and the message names each function.
@@ -146,7 +148,7 @@ function Test-Aborts {
 
 # Programs from upstream's generator do what the interpreter says. With these seeds, few have what the back end refuses.
 function Test-Generated {
-    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/generated.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) `
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/generated.rt" -Compiler $Compiler -BackEnd $BackEnd `
         -Crate 'windows/program','windows/generator','compiler/backend/codegen','compiler/encoding','compiler/base' -Directory "$root/generated" 6>"$root/generated.log"
     $folder = "$root/generated/programs"
     if (Test-Path $folder) { Remove-Item $folder -Recurse }
@@ -180,19 +182,8 @@ function Test-Generated {
     "$same of 320 programs do what the interpreter says, and the others are refused"
 }
 
-# rattle-arm64 itself, built by -BackEnd or by mir-native if that wasn't given.
-function Get-BackEnd {
-    if ($BackEnd) { return (Resolve-Path -LiteralPath $BackEnd).Path }
-    $program = "$PSScriptRoot/build/native/rattle-arm64/rattle_arm64.exe"
-    $sources = Get-ChildItem "$PSScriptRoot/native" -Recurse -File -Include '*.rt','*.ps1' | Where-Object FullName -notmatch 'tests'
-    $newest = ($sources | Measure-Object LastWriteTimeUtc -Maximum).Maximum
-    if (!(Test-Path $program) -or (Get-Item $program).LastWriteTimeUtc -lt $newest) {
-        [void](& "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/rattle-arm64.rt" -Compiler $Compiler -Crate $backendCrates `
-            -Directory (Split-Path $program) 6>"$root/rattle-arm64.log")
-    }
-    $program
-}
-$backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding'
+if (!$BackEnd) { $BackEnd = Get-BackEnd $Compiler }
+$BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path
 
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
     refused = { Test-Refused }; aborts = { Test-Aborts }; generated = { Test-Generated } }

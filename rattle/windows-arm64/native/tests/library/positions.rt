@@ -37,7 +37,8 @@ fn knows_the_end() {
 }
 
 fn reaches_far() {
-    let mut file = File::create_new("large").unwrap();
+    // It is empty and sparse.
+    let mut file = open("large");
     file.write_all_at(b"far", 5 << 30).unwrap();
     assert!(file.metadata().unwrap().len() == (5 << 30) + 3);
     let mut three = [0u8; 3];

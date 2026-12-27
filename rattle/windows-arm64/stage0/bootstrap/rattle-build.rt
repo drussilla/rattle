@@ -1,5 +1,5 @@
 //! Checks the crates of a manifest, in order, and writes the MIR of each to
-//! `FOLDER/NAME.mir`. The program mir-native then makes one executable from them.
+//! `FOLDER/NAME.mir`. The program rattle-arm64 then makes one executable from them.
 //!
 //! A line of the manifest is `NAME|ROOT|KIND|DEPENDENCIES`. The kind is `library`
 //! for a crate that `std` is made from. The dependencies are names from earlier
@@ -7,11 +7,18 @@
 //!
 //! The file has each batch of the crate's items as a unit, after its size in eight
 //! bytes. The same source builds with Stage 0 and with the compiler that it makes.
+//!
+//! `rattle-build --interpret CRATE INPUT OUTPUT FILE..` runs the `main` of a crate in the compiler's
+//! interpreter instead. The files are the MIR of all its crates. INPUT is what it reads, and OUTPUT gets what it
+//! prints. So the first rattle-arm64 needs no other back end. It takes thousands of times as long.
 #![targets("aarch64-windows", "x86_64-linux")]
 
+use base::ItemId;
+use codegen::Unit;
 use driver::{Diagnostic, Session};
 use engine::Mode;
 use files::Disk;
+use interpreter::{Options, Outcome, Program};
 use limits::{CompilationConfig, EffortConfig};
 use mir_library::Layouts;
 use pool::Pool;
@@ -20,6 +27,8 @@ use std::io::{self, Write};
 
 const MOST_ERRORS: usize = 20;
 const THREADS: usize = 8;
+/// Far more than rattle-arm64 needs for itself.
+const MOST_STEPS: u64 = 1 << 48;
 
 /// What the crates above this one are checked against.
 #[derive(Drop)]
@@ -123,9 +132,52 @@ fn check(line: &str, folder: &str, built: &mut Vec<Built>, pool: &Pool) -> Resul
     Ok(())
 }
 
+fn load(path: &str, program: &mut Program) -> Result<(), String> {
+    let Ok(bytes) = std::fs::read(path) else { return Err(format!("cannot read {}", path)); };
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let mut size = 0usize;
+        for index in 0..8usize { size = size | ((bytes[at + index] as usize) << (8 * index as u32)); }
+        at += 8;
+        if size > bytes.len() - at { return Err(format!("{} ends early", path)); }
+        let Ok(unit) = encoding::from_bytes::<Unit>(&bytes.as_slice()[at..at + size]) else { return Err(format!("{} is not MIR", path)); };
+        for it in unit.functions() { program.add_function(it.id(), it.name().as_str(), it.item().clone()); }
+        for it in unit.declarations() { program.add_declaration(it.id(), it.item().clone()); }
+        at += size;
+    }
+    Ok(())
+}
+
+fn interpret(words: &[String]) -> Result<(), String> {
+    if words.len() < 4 { return Err(String::from("usage  rattle-build --interpret CRATE INPUT OUTPUT FILE..")); }
+    let mut program = Program::new(CompilationConfig::default());
+    for path in words[3..].iter() { load(path.as_str(), &mut program)?; }
+    let Ok(input) = std::fs::read(words[1].as_str()) else { return Err(String::from("cannot read the input")); };
+    let mut options = Options::new();
+    options.stdin = input;
+    options.has_inputs = true;
+    options.limits.max_interpreted_steps = MOST_STEPS;
+    let run = program.run(ItemId::root(words[0].as_str()).child("main"), &[], &options);
+    let _ = io::stderr().write_all(run.stderr());
+    match run.outcome() {
+        Outcome::Returned(0) => {}
+        _ => return Err(format!("{}", run)),
+    }
+    if std::fs::write(words[2].as_str(), run.stdout()).is_err() { return Err(String::from("cannot write the output")); }
+    Ok(())
+}
+
 fn main() -> u8 {
     let Ok(args) = std::env::try_args() else { return 2; };
-    let mut paths = args.skip(1);
+    let mut words = Vec::new();
+    for it in args.skip(1) { words.push(it); }
+    if words.len() > 0 && words[0].as_str() == "--interpret" {
+        return match interpret(&words.as_slice()[1..]) {
+            Ok(()) => 0,
+            Err(why) => { report(&why); 1 }
+        };
+    }
+    let mut paths = words.into_iter();
     let (Some(manifest), Some(folder), None) = (paths.next(), paths.next(), paths.next()) else {
         report("usage  rattle-build MANIFEST FOLDER");
         return 2;

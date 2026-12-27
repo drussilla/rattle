@@ -101,7 +101,7 @@ if ($Crate -eq 'layout') {
                     'compiler/interpreter','compiler/backend/bodies:mir_library','compiler/driver'
                 foreach ($name in 'engine','lang_items','files','interpreter','mir_library','codegen') { $sizes[$name] = 80 }
                 $sizes.driver = 60
-                $edges.app += 'engine','files','limits','mir_library','driver'
+                $edges.app += 'engine','files','limits','mir_library','driver','interpreter','codegen'
             }
         }
     }

@@ -1,10 +1,10 @@
 # Can Rattle build itself on Windows ARM64?
 
-**Yes, without its proofs and its own back end.** Stage 0 builds this
-repository's compiler driver as a native Windows program. That program
-compiles the standard library and the compiler, and the result compiles them
-again to the same bytes. [mir-native](native/main.rs), written in Rust, and
-clang still turn MIR into machine code, and no contract is checked.
+**Yes, without its proofs.** Stage 0 builds this repository's compiler driver
+as a native Windows program. That program compiles the standard library, the
+compiler and an ARM64 back end, and the result compiles them again to the same
+bytes. All of that is Rattle: neither Rust nor clang takes part after Stage 0.
+No contract is checked.
 See [The compiler builds itself](#the-compiler-builds-itself).
 
 A separate pair of Rattle programs compiles small sources into Windows ARM64
@@ -12,8 +12,8 @@ executables with a back end that is written in Rattle too.
 
 ## The compiler builds itself
 
-From `rattle/windows-arm64`, with LLVM MinGW, `rustc` and an AnTT that has
-multi-query support, run
+From `rattle/windows-arm64`, with an AnTT that has multi-query support, and
+with LLVM MinGW and `rustc` for the first command only, run
 
 ```powershell
 $first = ./stage0/TestCompilerCrate.ps1 driver -StageCache ./build/compiler-cache `
@@ -21,24 +21,40 @@ $first = ./stage0/TestCompilerCrate.ps1 driver -StageCache ./build/compiler-cach
 $last = ./SelfBuild.ps1 -Compiler $first.Executable
 ./TestNative.ps1 -Compiler $last.Executable
 ./TestLibrary.ps1 -Compiler $last.Executable
+./TestBackend.ps1 -Compiler $last.Executable
 ./BuildNative.ps1 native/tests/words.rt -Compiler $last.Executable -Directory ./build/words
 ```
 
 | Generation | Compiled by | Time |
 |---|---|---|
 | 1 | Stage 0, the reference front end in AnTT | hours from nothing, about 15 minutes if only the program changed |
-| 2 | generation 1 | 45 s |
-| 3 | generation 2 | 18 s |
+| The first back end | generation 1's interpreter | 34 minutes, once |
+| 2 | generation 1 | 25 s |
+| 3 | generation 2 | 10 s |
 
-[SelfBuild.ps1](SelfBuild.ps1) makes generations 2 and 3. It requires the
-same MIR for each of the 42 crates and the same executable, byte for byte.
+[SelfBuild.ps1](SelfBuild.ps1) makes generations 2 and 3 of the compiler and of
+the back end. It requires the same MIR for each of the compiler's 42 crates
+and the same executables, byte for byte.
 
 [rattle-build.rt](stage0/bootstrap/rattle-build.rt) is the program in all
 three. It runs the compiler's [driver](../compiler/driver/src/lib.rt) on the
 crates of a manifest and writes the MIR of each. [BuildNative.ps1](BuildNative.ps1)
 makes the manifest from the `BUILD.bazel` files, and then an executable:
-`mir-native` reads the MIR of the whole program, instantiates what `main`
-reaches and writes LLVM IR, which clang compiles.
+[rattle-arm64](native/rattle-arm64.rt) reads the MIR of the whole program,
+instantiates what `main` reaches and writes machine code and the `.exe`.
+
+[Design.md](native/Design.md) describes that back end. It is a port of upstream's
+quick generator for x86-64, and [Backend.ps1](native/Backend.ps1) copies what they
+share. [TestBackend.ps1](TestBackend.ps1) tests it, and is the only one here that
+needs clang, for the encoder's test.
+
+The back end is a Rattle program, so something else has to compile it once. The
+compiler has an interpreter for MIR, which computes constants. So
+`rattle-build --interpret` runs the back end on its own MIR, and prints the first
+`rattle_arm64.exe`. [First.ps1](native/First.ps1) does that when `BuildNative.ps1`
+finds none, and keeps it in `build/native/first`. It makes all later ones, so an
+edit of the back end can't break the tool that builds it. Delete that folder if
+the format of MIR changes.
 
 - Generations 2 and 3 build for `aarch64-windows`, and generation 1 for
   `x86_64-linux`. [Compiler.ps1](native/Compiler.ps1) makes that change in a
@@ -1090,7 +1106,9 @@ It cannot diagnose a failure before name resolution.
 2. **Generate Windows code in Rattle.** The [driver](../compiler/driver/src/outputs.rt)
    selects `X64Linux` and the [backend](../compiler/backend/codegen/src/program.rt)
    selects Linux startup. The [ARM64 backend](stage0/bootstrap/arm64) here
-   covers a small subset. Until it covers the language, `mir-native` and clang
-   are trusted.
+   covers a small subset. [rattle-arm64](native/rattle-arm64.rt) covers the
+   compiler, but `rattle` doesn't call it, and it refuses some rare operations
+   that no part of the compiler uses. [Design.md](native/Design.md#what-it-compiles)
+   lists them.
 3. **Check the proofs.** The full compiler links a Rust AnTT image through
    the upstream Linux build. That integration needs a Windows equivalent.

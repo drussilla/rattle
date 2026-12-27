@@ -9,17 +9,16 @@
 param(
     [Parameter(Mandatory)][string]$Compiler,
     [string[]]$Only = @(),
-    # A rattle-arm64 that makes the executables, in folders of their own.
+    # A rattle-arm64 to test. Without it, BuildNative.ps1 finds or makes one.
     [string]$BackEnd
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
-$making = @{ Compiler = $Compiler }
-if ($BackEnd) { $making.BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path }
+$making = @{ Compiler = $Compiler; BackEnd = $BackEnd }
 $sources = "$PSScriptRoot/native/tests/library"
 $refused = "$PSScriptRoot/native/tests/refused"
-$root = "$PSScriptRoot/build/native/library-tests$(if ($BackEnd) { '-arm64' })"
+$root = "$PSScriptRoot/build/native/library-tests"
 $programs = @(Get-ChildItem "$sources/*.rt", "$refused/*.rt" | Where-Object { !$Only -or $_.BaseName -in $Only } | Sort-Object Name)
 if ($Only | Where-Object { $_ -notin $programs.BaseName }) { throw "There is no test for each of $Only." }
 
@@ -105,6 +104,15 @@ $special = @{
         $got = Invoke-Program $Path '' $Work
         Assert-Equal 'What files gives' "ok`n0" "$($got.Output)$($got.Code)$($got.Errors)"
     }
+    positions = {
+        param($Path, $Work)
+        # Windows would write 5 GiB of zeros before what the program writes, if the file weren't sparse.
+        [IO.File]::Create("$Work/large").Dispose()
+        fsutil sparse setflag "$Work/large" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'The disk has no sparse files.' }
+        $got = Invoke-Program $Path '' $Work
+        Assert-Equal 'What positions gives' "ok`n0" "$($got.Output)$($got.Code)$($got.Errors)"
+    }
     environment = {
         param($Path, $Work)
         $got = Invoke-Program $Path '' $Work @{ Rattle_Test = 'one=two' }
@@ -173,11 +181,31 @@ $special = @{
     }
 }
 
-# A program needs Windows, and the C runtime if clang links it.
+# The DLLs that an executable names.
+function Read-Imports([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $header = [BitConverter]::ToInt32($bytes, 60)
+    $sections = $header + 24 + [BitConverter]::ToUInt16($bytes, $header + 20)
+    # Where something is in the file that has this address in memory.
+    $find = { param($address)
+        for ($at = $sections; $at -lt $sections + 40 * [BitConverter]::ToUInt16($bytes, $header + 6); $at += 40) {
+            $start = [BitConverter]::ToInt32($bytes, $at + 12)
+            if ($address -ge $start -and $address -lt $start + [BitConverter]::ToInt32($bytes, $at + 16)) { return $address - $start + [BitConverter]::ToInt32($bytes, $at + 20) }
+        }
+        throw "Nothing in $Path is at $address."
+    }
+    # The second directory lists them, with 20 bytes for each and zeros at the end.
+    for ($at = & $find ([BitConverter]::ToInt32($bytes, $header + 24 + 120)); $name = [BitConverter]::ToInt32($bytes, $at + 12); $at += 20) {
+        $from = & $find $name
+        [Text.Encoding]::ASCII.GetString($bytes, $from, [Array]::IndexOf($bytes, [byte]0, $from) - $from)
+    }
+}
+
+# A program needs only Windows.
 function Assert-Imports([string]$Path) {
-    $names = @(llvm-readobj --coff-imports $Path | Where-Object { $_ -match '^  Name: (.+)$' } | ForEach-Object { $Matches[1] })
-    if ($LASTEXITCODE -ne 0 -or !$names) { throw "llvm-readobj found no imports in $Path." }
-    $other = $names | Where-Object { $_ -notin 'KERNEL32.dll','ntdll.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll' -and ($BackEnd -or $_ -notlike 'api-ms-win-crt-*.dll') }
+    $names = @(Read-Imports $Path)
+    if (!$names) { throw "$Path has no imports." }
+    $other = $names | Where-Object { $_ -notin 'KERNEL32.dll','ntdll.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll' }
     if ($other) { throw "$Path needs $($other -join ', ')." }
 }
 
@@ -222,7 +250,7 @@ function Test-Refused([IO.FileInfo]$File) {
 }
 
 $failed = @()
-if (!$Only -and !$BackEnd) { Assert-Imports $Compiler }
+if (!$Only) { Assert-Imports $Compiler }
 foreach ($file in $programs) {
     try {
         if ($file.DirectoryName -ceq (Get-Item $refused).FullName) { Test-Refused $file } else { Test-Program $file }

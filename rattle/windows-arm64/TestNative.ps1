@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
-    # A rattle-arm64 that makes the executables, in folders of their own.
+    # A rattle-arm64 to test. Without it, BuildNative.ps1 finds or makes one.
     [string]$BackEnd
 )
 $ErrorActionPreference = 'Stop'
@@ -12,9 +12,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/Tools.ps1"
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
-$making = @{ Compiler = $Compiler }
-if ($BackEnd) { $making.BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path }
-$root = "$PSScriptRoot/build/native/tests$(if ($BackEnd) { '-arm64' })"
+$making = @{ Compiler = $Compiler; BackEnd = $BackEnd }
+$root = "$PSScriptRoot/build/native/tests"
 $built = & "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/tests/words.rt" @making -Directory "$root/words"
 $said = (& $built.Executable) -join "`n"
 $status = $LASTEXITCODE

@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # Build one program, and every crate below it, from the sources in this repository.
-# rattle-build checks the crates and writes their MIR. mir-native turns the MIR
-# into LLVM IR, and clang makes the executable from that, or -BackEnd makes it alone.
+# rattle-build checks the crates and writes their MIR, and rattle-arm64 makes the
+# executable from that. Nothing else is needed.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory,Position=0)][string]$Source,
@@ -9,10 +9,12 @@ param(
     # Labels as in BUILD.bazel. library/std is always there.
     [string[]]$Crate = @(),
     [Parameter(Mandatory)][string]$Directory,
-    # rattle-arm64, which makes the executable without mir-native and clang.
+    # A rattle-arm64. Without it, there is one that this script makes when it is needed.
     [string]$BackEnd,
-    [ValidateRange(0,3)][int]$Optimization = 1,
-    [ValidateRange(1,64)][int]$Jobs = 6
+    # Leave out the executable.
+    [switch]$MirOnly,
+    # Use upstream's library, for a program that the compiler's interpreter runs.
+    [switch]$ForLinux
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -25,14 +27,14 @@ $rattle = (Resolve-Path "$win/..").Path
 . "$win/native/Library.ps1"
 . "$win/native/Compiler.ps1"
 . "$win/native/Backend.ps1"
+. "$win/native/First.ps1"
+if ($ForLinux -and !$MirOnly) { throw '-ForLinux needs -MirOnly.' }
 $Source = (Resolve-Path -LiteralPath $Source).Path
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Directory, $PWD.Path)).FullName
-foreach ($name in 'mir','ir') {
-    # Only files of an earlier run of this script are here.
-    $path = [IO.Directory]::CreateDirectory("$folder/$name").FullName
-    Get-ChildItem -LiteralPath $path -File | Where-Object Extension -in '.mir','.ll','.o' | Remove-Item
-}
+# Only files of an earlier run of this script are here.
+[void][IO.Directory]::CreateDirectory("$folder/mir")
+Get-ChildItem -LiteralPath "$folder/mir" -File -Filter '*.mir' | Remove-Item
 
 # The compiler gets paths from the rattle folder, so that its output does not
 # depend on where the repository is.
@@ -54,8 +56,10 @@ if ((Split-Path $Source) -ceq (Resolve-Path "$win/stage0/bootstrap").Path) {
 
 $replaced = @{}
 $roots = @{}
-$windows = New-WindowsLibrary "$win/build/native/library"
-foreach ($label in $windows.Keys) { $roots[$label] = Get-ShortPath $windows[$label] }
+if (!$ForLinux) {
+    $windows = New-WindowsLibrary "$win/build/native/library"
+    foreach ($label in $windows.Keys) { $roots[$label] = Get-ShortPath $windows[$label] }
+}
 $codegen = 'compiler/backend/codegen'
 if ($Crate -match '^(compiler|windows)/') {
     $replaced = Get-ReplacedDependencies
@@ -100,33 +104,11 @@ Push-Location $rattle
 try { Invoke-Step 'Rattle' { & $Compiler (Get-ShortPath "$folder/manifest.txt") (Get-ShortPath "$folder/mir") 2>&1 } }
 finally { Pop-Location }
 
+if ($MirOnly) { return [pscustomobject]@{ Mir="$folder/mir"; Manifest="$folder/manifest.txt" } }
+
+if (!$BackEnd) { $BackEnd = Get-BackEnd $Compiler }
 $files = $names | ForEach-Object { "$folder/mir/$_.mir" }
 $executable = "$folder/$main.exe"
-if ($BackEnd) {
-    if (Test-Path $executable) { Remove-Item $executable }
-    Invoke-Step 'rattle-arm64' { & $BackEnd $main $executable @files 2>&1 }
-    return [pscustomobject]@{ Executable=$executable; Mir="$folder/mir"; Manifest="$folder/manifest.txt" }
-}
-
-$emitter = "$win/build/native/mir-native.exe"
-$newest = (Get-ChildItem "$win/native/*.rs" | Measure-Object LastWriteTimeUtc -Maximum).Maximum
-[void][IO.Directory]::CreateDirectory("$win/build/native")
-Invoke-Alone $emitter {
-    if (!(Test-Path $emitter) -or (Get-Item $emitter).LastWriteTimeUtc -lt $newest) {
-        Invoke-Step 'rustc' { rustc --edition 2024 -O "$win/native/main.rs" -o $emitter }
-    }
-}
-Invoke-Step 'mir-native' { & $emitter $main "$folder/ir" ($Jobs * 4) @files 2>&1 }
-
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$objects = Get-ChildItem "$folder/ir/*.ll" | Sort-Object Length -Descending |
-    ForEach-Object -ThrottleLimit $Jobs -Parallel {
-        $said = clang "-O$using:Optimization" -Wno-override-module -c $_.FullName -o "$($_.FullName).o" 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "clang failed on $($_.Name): $($said | Select-Object -First 5)" }
-        "$($_.FullName).o"
-    }
-Write-Host ('clang took {0:n1} s' -f $clock.Elapsed.TotalSeconds)
-# A response file keeps the command short.
-[IO.File]::WriteAllLines("$folder/ir/objects.txt", @($objects | Sort-Object | ForEach-Object { '"' + $_.Replace('\','/') + '"' }))
-Invoke-Step 'link' { clang "@$folder/ir/objects.txt" -o $executable -lsynchronization -lbcrypt '-Wl,--no-insert-timestamp' }
+if (Test-Path $executable) { Remove-Item $executable }
+Invoke-Step 'rattle-arm64' { & $BackEnd $main $executable @files 2>&1 }
 [pscustomobject]@{ Executable=$executable; Mir="$folder/mir"; Manifest="$folder/manifest.txt" }

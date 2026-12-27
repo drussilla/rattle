@@ -1,18 +1,18 @@
 # Native Windows ARM64: the library and the back end, in Rattle
 
-Status: approved on 2026-12-26. Steps 1 and 2 of the [order of work](#order-of-work),
-the library, are done. The back end isn't built yet.
+Status: approved on 2026-12-26, and done on 2026-12-27. Every step of the
+[order of work](#order-of-work) is, the last in another way than planned.
 
 ## Intent
 
 When this was written, [BuildNative.ps1](../BuildNative.ps1) turned the compiler's MIR into a
-Windows program with [mir-native](main.rs), 4,200 lines of Rust that write LLVM
+Windows program with `mir-native`, 4,200 lines of Rust that wrote LLVM
 IR, and clang. The program then believed that it ran on Linux:
 `linux.c` translated the library's Linux calls for Windows.
 
 This replaces all three with Rattle. The library calls Windows itself, and a
-Rattle program writes the machine code and the `.exe`. `linux.c` is deleted, and
-`mir-native` will be.
+Rattle program writes the machine code and the `.exe`. `linux.c` and `mir-native`
+are deleted.
 
 ## Goals
 
@@ -22,8 +22,8 @@ Rattle program writes the machine code and the `.exe`. `linux.c` is deleted, and
   and writes an ARM64 `.exe`. No clang, linker, C runtime or C file takes part.
 - **`SelfBuild.ps1` passes that way:** the compiler and the back end build
   themselves twice, with the same MIR and executables.
-- **A chain from sources:** Stage 0 builds the first back end too, so nothing
-  depends on `mir-native` or on a binary that someone kept.
+- **A chain from sources:** nothing depends on `mir-native` or on a binary that
+  someone kept.
 
 ## Not goals
 
@@ -148,13 +148,19 @@ The copy is made as in part 1.
 ### What it compiles
 
 Everything in the compiler and its library, and any other program that the
-quick generator takes. That is less than `mir-native` takes. A program doesn't
+quick generator takes. That is less than `mir-native` took. A program doesn't
 build if it reaches one of these:
 
 - opening a `dyn` that hides a type, as upcasting does (`with_witness`);
-- an operation on lanes that quick's README lists as declined, or one of the
-  rarer operations on 128 bits;
+- an operation on lanes that quick's README lists as declined, or a vector of
+  over 128 bytes;
+- one of the rarer operations: some on 128 bits, funnel shifts, products without
+  carries, and atomic updates other than sums. The library makes its other
+  updates from compare-and-swap, so those work;
+- a variable of over 1 MiB, or a function with over 2 MiB of them;
 - a function that resumes, unless the specializer makes it a plain one.
+
+The error names each such function and says why.
 
 None of the compiler's 42 crates opens a `dyn`. These can be added later, one
 at a time.
@@ -229,18 +235,17 @@ at a time.
    what clang's assembler makes of the same text. This needs clang, and the
    build doesn't.
 3. **Operations.** Small programs for each operation of the instruction set and
-   its edges, for all widths. Built by both `mir-native` and the new back end,
-   the output has to be equal. `mir-native` can be wrong too, so a difference is
-   settled by the MIR's definition. The agreed output is kept beside each
-   program, so the test still works when `mir-native` is gone.
+   its edges, for all widths. The output was compared with that of the same
+   program from `mir-native` or `rustc`, and is kept beside it.
 4. **Generated programs.** Upstream's generator of random programs
    (`codegen/baseline/tests/programs`), run in the compiler's interpreter and as
-   ARM64 code.
+   ARM64 code. The test has 320. In one run of 2,130, 1,995 were built and none
+   differed.
 5. **Threads.** Atomic counters, a mutex and message passing under load. These
    can only show an error, not rule one out.
 6. **The compiler.** `rattle-build`, built by the new back end, has to write the
    same MIR for all 42 crates as the one that LLVM made from the same sources.
-   This runs once, before `mir-native` goes. After that, the fixed point of
+   This ran once, before `mir-native` went. Since then, the fixed point of
    test 7 stands in for it.
 7. **`TestNative.ps1` and `SelfBuild.ps1`,** without `mir-native` or clang.
 8. **The imports** of the finished compiler name only Windows's own DLLs.
@@ -261,20 +266,17 @@ Each part is first tested with a known one on the other side.
    large variable that quick declines. Tests 2 to 5 pass.
 5. **Self-build.** Done. Tests 6 to 8 pass, with `mir-native` making only the first
    back end. The compile time and code size are reported beside LLVM's.
-6. **From sources.** Stage 0 builds the first back end. Then `mir-native` is
-   deleted, `BuildNative.ps1` calls neither `rustc` nor clang, and the documents
-   change.
-
-Until step 6, each build takes seconds, since today's compiler and `mir-native`
-make it.
+6. **From sources.** Done, but Stage 0 doesn't build the back end. The compiler
+   has an interpreter, which computes constants, and Stage 0 builds that anyway.
+   So `rattle-build --interpret` runs the back end's MIR, and what that compiles
+   is the back end itself. It takes 34 minutes, once. `mir-native` is deleted, and
+   `BuildNative.ps1` calls neither `rustc` nor clang.
 
 ## Risks
 
-- **Step 6 is the slow one.** Stage 0 has to translate about 45,000 more lines,
-  contracts not counted, which is more than the resolver, its largest crate so
-  far. It takes hours for each full try, most of the machine's memory, and
-  probably more edits where Stage 0 lacks a method. If it can't be done,
-  `mir-native` stays as the seed of the first back end, and only that.
+- **The first back end is only as right as the interpreter.** It has to be the
+  same file as the one that it makes of itself, and `SelfBuild.ps1` compares two
+  more generations.
 - **Hidden x86 assumptions** in the part that is used as it is. Tests 3, 4 and 6
   are there to find them.
 - **Upstream's library changes.** Each file that we replace whole can fall
@@ -288,7 +290,7 @@ make it.
 ## Results
 
 Measured on a laptop with 8 cores, on December 27, 2026. The compiler writes the
-MIR of all 42 crates, and LLVM's side is `mir-native` with clang's `-O1`.
+MIR of all 42 crates, and LLVM's side was `mir-native` with clang's `-O1`.
 
 | | This back end | LLVM |
 |---|---|---|
