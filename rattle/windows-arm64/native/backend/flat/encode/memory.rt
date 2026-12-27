@@ -1,0 +1,176 @@
+//! Loads, stores and atomic operations.
+
+use super::{Encoder, reg, words};
+use flat_ir::*;
+
+pub const NO_INDEX: u8 = 255;
+
+/// `base + (index << scale) + offset`, where the offset is signed.
+#[derive(Clone, Copy)]
+pub struct Address {
+    pub base: u8,
+    pub index: u8,
+    pub scale: u8,
+    pub offset: u32,
+}
+
+#[inline(always)]
+pub fn at(base: u8, offset: u32) -> Address {
+    Address { base, index: NO_INDEX, scale: 0, offset }
+}
+
+/// Whether an instruction for so many bytes can name the address.
+#[inline(always)]
+pub fn is_near(from: Address, width: u8) -> bool {
+    if from.index != NO_INDEX {
+        return from.offset == 0 && (from.scale == 0 || 1 << (from.scale % 8) == width);
+    }
+    is_scaled(from.offset, width) || is_close(from.offset)
+}
+
+#[inline(always)]
+fn is_scaled(offset: u32, width: u8) -> bool {
+    offset % width as u32 == 0 && offset / (width as u32) < 1 << 12
+}
+
+#[inline(always)]
+fn is_close(offset: u32) -> bool {
+    offset.wrapping_add(256) < 512
+}
+
+/// Leaves the address in a register, which may be one that it names. Only the base may be `sp`. With
+/// an offset of 16 MiB or more, this may overwrite `x17`, or `x16` if the address goes to `x17`.
+pub fn point(out: &mut Encoder, to: u8, from: Address) {
+    let mut base = from.base;
+    if from.index != NO_INDEX {
+        if base != RSP {
+            words::alu_shifted(out, ADD, 8, to, base, from.index, from.scale);
+        } else {
+            words::add_to_stack(out, to, base, from.index, from.scale);
+        }
+        base = to;
+        if from.offset == 0 {
+            return;
+        }
+    }
+    let offset = from.offset as i32 as i64 as u64;
+    if words::immediate(out, ADD, 8, to, base, offset) {
+        return;
+    }
+    let (operator, size) = if offset >> 63 == 0 { (ADD, offset) } else { (SUB, offset.wrapping_neg()) };
+    if size < 1 << 24 {
+        words::immediate(out, operator, 8, to, base, size & 0xFFF000);
+        words::immediate(out, operator, 8, to, to, size & 0xFFF);
+    } else {
+        // Such a constant needs a register of its own.
+        let scratch = if to != base { to } else if to == 17 { 16 } else { 17 };
+        words::constant(out, scratch, offset);
+        words::add_to_stack(out, to, base, scratch, 0);
+    }
+}
+
+/// The same place as an address that an instruction can name. It may take the scratch register.
+#[inline(always)]
+pub fn reach(out: &mut Encoder, from: Address, width: u8, scratch: u8) -> Address {
+    if is_near(from, width) {
+        return from;
+    }
+    point(out, scratch, from);
+    at(scratch, 0)
+}
+
+/// The code has the size in its top bits, and says what to do in bits 22 and up.
+#[inline(always)]
+fn access(out: &mut Encoder, code: u32, width: u8, own: u8, at: Address) {
+    if at.index != NO_INDEX {
+        let shifted = ((at.scale != 0) as u32) << 12;
+        out.three(code | 0x0020_6800 | shifted, own, at.base, at.index);
+    } else if is_scaled(at.offset, width) {
+        out.two(code | 1 << 24 | at.offset / (width as u32) << 10, own, at.base);
+    } else {
+        out.two(code | at.offset % 512 << 12, own, at.base);
+    }
+}
+
+#[inline(always)]
+fn size(width: u8) -> u32 {
+    match width {
+        1 => 0,
+        2 => 1 << 30,
+        4 => 2 << 30,
+        _ => 3 << 30,
+    }
+}
+
+/// The address is one that `is_near` accepts.
+#[inline(always)]
+pub fn load(out: &mut Encoder, width: u8, to: u8, from: Address, is_signed: bool) {
+    let how = if is_signed && width < 8 { 0x0080_0000 } else { 0x0040_0000 };
+    access(out, 0x3800_0000 | size(width) | how, width, to, from);
+}
+
+#[inline(always)]
+pub fn store(out: &mut Encoder, width: u8, from: u8, to: Address) {
+    access(out, 0x3800_0000 | size(width), width, from, to);
+}
+
+/// The size of a vector is its own.
+#[inline(always)]
+fn float_size(width: u8) -> u32 {
+    if width == VECTOR_BYTES { 0x0080_0000 } else { size(width) }
+}
+
+#[inline(always)]
+pub fn load_float(out: &mut Encoder, width: u8, to: u8, from: Address) {
+    access(out, 0x3C40_0000 | float_size(width), width, to, from);
+}
+
+#[inline(always)]
+pub fn store_float(out: &mut Encoder, width: u8, from: u8, to: Address) {
+    access(out, 0x3C00_0000 | float_size(width), width, from, to);
+}
+
+/// Two whole words side by side, less than 512 bytes after `base`.
+#[inline(always)]
+pub fn load_pair(out: &mut Encoder, first: u8, second: u8, base: u8, offset: u32) {
+    pair(out, 0xA940_0000, first, second, base, offset);
+}
+
+#[inline(always)]
+pub fn store_pair(out: &mut Encoder, first: u8, second: u8, base: u8, offset: u32) {
+    pair(out, 0xA900_0000, first, second, base, offset);
+}
+
+/// Takes so many bytes of the stack, and stores both at its new end.
+#[inline(always)]
+pub fn push_pair(out: &mut Encoder, first: u8, second: u8, size: u32) {
+    pair(out, 0xA980_0000, first, second, RSP, size.wrapping_neg());
+}
+
+#[inline(always)]
+pub fn pop_pair(out: &mut Encoder, first: u8, second: u8, size: u32) {
+    pair(out, 0xA8C0_0000, first, second, RSP, size);
+}
+
+#[inline(always)]
+fn pair(out: &mut Encoder, code: u32, first: u8, second: u8, base: u8, offset: u32) {
+    out.two(code | offset / 8 % 128 << 15 | reg(second) << 10, first, base);
+}
+
+/// Any atomic operation but one that compares. It only gives the low bytes a meaning.
+#[inline(always)]
+pub fn sync(out: &mut Encoder, which: u8, width: u8, own: u8, pointer: u8) {
+    match which {
+        ATOMIC_LOAD => out.two(0x08DF_FC00 | size(width), own, pointer),
+        ATOMIC_STORE => out.two(0x089F_FC00 | size(width), own, pointer),
+        SWAP => out.three(0x38E0_8000 | size(width), own, pointer, own),
+        FETCH_ADD => out.three(0x38E0_0000 | size(width), own, pointer, own),
+        _ => unreachable!(),
+    }
+}
+
+/// Stores the new word if the old one is there. The old one's register gets what was there.
+#[inline(always)]
+pub fn compare_swap(out: &mut Encoder, width: u8, old: u8, new: u8, pointer: u8) {
+    out.three(0x08E0_FC00 | size(width), new, pointer, old);
+}

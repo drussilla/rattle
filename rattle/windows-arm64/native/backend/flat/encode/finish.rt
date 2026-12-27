@@ -1,0 +1,105 @@
+//! Gives each jump its shortest form that is sure to reach, and puts it in the code.
+
+use crate::encode::{ALWAYS, ENTRY, IS_ZERO, Jump, Point, Reference, push_word};
+use crate::table::Table;
+use flat_ir::low;
+use object::{Relocation, Symbol};
+
+pub const NO_JUMP: Jump = Jump { bytes: 0, label: 0, condition: 0, before: 0 };
+
+/// A plain jump goes less far than this, either way.
+pub const REACH: usize = 1 << 27;
+/// So does one with a condition.
+const NEAR: usize = 1 << 20;
+/// The most bytes that a jump takes.
+pub const LONGEST: u32 = 8;
+
+/// Sets `before` in the entry after each of these jumps.
+pub fn size_jumps(jumps: &mut Table<Jump>, labels: &Table<Point>, count: u32) {
+    for index in 0..count {
+        let jump = jumps.item(index);
+        let size = size_of(jumps, jump, index, labels.item(jump.label));
+        jumps.item_mut(index + 1).before = jump.before + size;
+    }
+}
+
+/// Going forward, the jumps between are taken to be long.
+#[inline(always)]
+fn size_of(jumps: &Table<Jump>, jump: Jump, index: u32, to: Point) -> u32 {
+    if jump.condition == ENTRY {
+        return 4;
+    }
+    let distance = if to.jumps > index {
+        to.bytes - jump.bytes + (to.jumps - index - 1) as usize * LONGEST as usize
+    } else {
+        jump.bytes - to.bytes + (jump.before - jumps.item(to.jumps).before) as usize + 1
+    };
+    if distance == 0 {
+        0
+    } else if jump.condition == ALWAYS || distance < NEAR - LONGEST as usize {
+        4
+    } else {
+        LONGEST
+    }
+}
+
+/// `tested` gives the register that a jump tests.
+pub fn weave(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    jumps: &Table<Jump>,
+    labels: &Table<Point>,
+    count: u32,
+    tested: impl Fn(u32) -> u8 + Copy,
+) {
+    out.clear();
+    let mut done = 0;
+    for index in 0..count {
+        let jump = jumps.item(index);
+        let size = jumps.item(index + 1).before - jump.before;
+        out.extend_from_slice(&bytes[done..jump.bytes]);
+        done = jump.bytes;
+        let target = offset(jumps, labels.item(jump.label));
+        let distance = target.wrapping_sub(low(jump.bytes as u64) + jump.before);
+        if size == 4 {
+            push_word(out, plain_or_near(jump.condition, distance, tested(index)));
+        } else if size == LONGEST {
+            push_word(out, near(jump.condition ^ 1, LONGEST, tested(index)));
+            push_word(out, plain(distance.wrapping_sub(4)));
+        }
+    }
+    out.extend_from_slice(&bytes[done..bytes.len()]);
+}
+
+#[inline(always)]
+fn plain_or_near(condition: u8, distance: u32, tested: u8) -> u32 {
+    if condition >= ALWAYS { plain(distance) } else { near(condition, distance, tested) }
+}
+
+#[inline(always)]
+fn plain(distance: u32) -> u32 {
+    0x1400_0000 | (distance >> 2) % (1 << 26)
+}
+
+#[inline(always)]
+fn near(condition: u8, distance: u32, tested: u8) -> u32 {
+    let distance = (distance >> 2) % (1 << 19) << 5;
+    if condition < IS_ZERO {
+        return 0x5400_0000 | distance | condition as u32;
+    }
+    let whole = ((tested / 32) as u32) << 31;
+    0x3400_0000 | whole | ((condition - IS_ZERO) as u32) << 24 | distance | (tested % 32) as u32
+}
+
+pub fn relocations(references: &Table<Reference>, jumps: &Table<Jump>) -> Vec<Relocation<Symbol>> {
+    let mut out = Vec::with_capacity(references.len() as usize);
+    for it in references.as_slice() {
+        out.push(Relocation::new(offset(jumps, it.start), it.field, it.target));
+    }
+    out
+}
+
+#[inline(always)]
+fn offset(jumps: &Table<Jump>, point: Point) -> u32 {
+    low(point.bytes as u64) + jumps.item(point.jumps).before
+}

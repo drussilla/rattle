@@ -1,0 +1,304 @@
+//! Instructions on words. A width of 8 is for whole registers, and any other for their low four
+//! bytes, which leaves zeros above them.
+
+use super::{Encoder, HS, ZERO, reg, wide};
+use flat_ir::*;
+
+#[inline(always)]
+pub fn mov(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.three(0x2A00_0000 | wide(width), to, ZERO, from);
+}
+
+/// In as few instructions as it takes.
+pub fn constant(out: &mut Encoder, to: u8, word: u64) {
+    let width = if word >> 32 == 0 { 4 } else { 8 };
+    let parts = width as u32 / 2;
+    let (mut zeros, mut ones) = (0, 0);
+    for part in 0..parts {
+        zeros += (half(word, part) == 0) as u32;
+        ones += (half(word, part) == 0xFFFF) as u32;
+    }
+    if zeros + 1 < parts
+        && ones + 1 < parts
+        && let Some(bits) = logical_immediate(word, width)
+    {
+        return out.two(0x3200_0000 | wide(width) | bits << 10, to, ZERO);
+    }
+    let (rest, code) = if ones > zeros { (0xFFFF, 0x1280_0000) } else { (0, 0x5280_0000) };
+    let mut is_first = true;
+    for part in 0..parts {
+        let bits = half(word, part);
+        if bits == rest {
+            continue;
+        }
+        let place = wide(width) | part << 21 | reg(to);
+        if is_first {
+            out.word(code | place | (bits ^ rest) << 5);
+        } else {
+            out.word(0x7280_0000 | place | bits << 5);
+        }
+        is_first = false;
+    }
+    if is_first {
+        out.word(code | wide(width) | reg(to));
+    }
+}
+
+#[inline(always)]
+fn half(word: u64, part: u32) -> u32 {
+    (word >> (part % 4 * 16) & 0xFFFF) as u32
+}
+
+/// The thirteen bits that stand for a pattern: a run of ones in 2, 4, 8, 16, 32 or 64 bits, turned
+/// by some, and repeated.
+pub fn logical_immediate(word: u64, width: u8) -> Option<u32> {
+    let word = if width == 8 { word } else { word & 0xFFFF_FFFF | word << 32 };
+    if word == 0 || word == u64::MAX {
+        return None;
+    }
+    let mut size = 64;
+    while size > 2 && word.rotate_right(size / 2) == word {
+        size /= 2;
+    }
+    // Turned so that it starts with its run.
+    let ones = u64::MAX >> (64 - size);
+    let start = if word & 1 == 0 {
+        word.trailing_zeros()
+    } else {
+        // The run may go on from the top of the pattern.
+        (64 - (!word).leading_zeros()) % size
+    };
+    let run = word.rotate_right(start) & ones;
+    if run & run.wrapping_add(1) != 0 {
+        return None;
+    }
+    let length = run.trailing_ones();
+    let turned = (size - start % size) % size;
+    let sizes = if size == 64 { 1 << 12 } else { !(size * 2 - 1) & 0x3F };
+    Some(sizes | turned << 6 | length - 1)
+}
+
+/// `CMP` gives nothing but the flags. Register 31 is zero.
+#[inline(always)]
+pub fn alu(out: &mut Encoder, operator: u8, width: u8, to: u8, left: u8, right: u8) {
+    alu_shifted(out, operator, width, to, left, right, 0);
+}
+
+/// The right operand goes that many bits to the left first.
+#[inline(always)]
+pub fn alu_shifted(out: &mut Encoder, operator: u8, width: u8, to: u8, left: u8, right: u8, up: u8) {
+    let code = match operator {
+        ADD => 0x0B00_0000,
+        OR => 0x2A00_0000,
+        AND => 0x0A00_0000,
+        SUB => 0x4B00_0000,
+        XOR => 0x4A00_0000,
+        CMP => 0x6B00_0000,
+        _ => unreachable!(),
+    };
+    let to = if operator == CMP { ZERO } else { to };
+    out.three(code | wide(width) | (up as u32 % 64) << 10, to, left, right);
+}
+
+/// Adds a register that goes up to four bits to the left. The first may be `sp`.
+#[inline(always)]
+pub fn add_to_stack(out: &mut Encoder, to: u8, left: u8, right: u8, up: u8) {
+    out.three(0x8B20_6000 | (up as u32 % 8) << 10, to, left, right);
+}
+
+/// Gives whether an instruction can hold the constant. To add or subtract, register 31 is `sp`,
+/// and for the others it is zero.
+pub fn immediate(out: &mut Encoder, operator: u8, width: u8, to: u8, left: u8, word: u64) -> bool {
+    match operator {
+        ADD => return add_or_sub(out, 0x1100_0000, width, to, left, word),
+        SUB => return add_or_sub(out, 0x5100_0000, width, to, left, word),
+        CMP => return add_or_sub(out, 0x7100_0000, width, ZERO, left, word),
+        _ => {}
+    }
+    let Some(bits) = logical_immediate(word, width) else {
+        return false;
+    };
+    let code = match operator {
+        OR => 0x3200_0000,
+        AND => 0x1200_0000,
+        XOR => 0x5200_0000,
+        _ => unreachable!(),
+    };
+    out.two(code | wide(width) | bits << 10, to, left);
+    true
+}
+
+/// To add a number is to subtract its opposite, and the two codes differ in one bit.
+fn add_or_sub(out: &mut Encoder, code: u32, width: u8, to: u8, left: u8, word: u64) -> bool {
+    let mask = if width == 8 { u64::MAX } else { 0xFFFF_FFFF };
+    let (plain, opposite) = (word & mask, word.wrapping_neg() & mask);
+    let (code, bits) = if let Some(bits) = twelve(plain) {
+        (code, bits)
+    } else if let Some(bits) = twelve(opposite) {
+        (code ^ 1 << 30, bits)
+    } else {
+        return false;
+    };
+    out.two(code | wide(width) | bits << 10, to, left);
+    true
+}
+
+/// Twelve bits, or twelve bits that are twelve higher.
+#[inline(always)]
+pub fn twelve(word: u64) -> Option<u32> {
+    if word < 1 << 12 {
+        Some(word as u32)
+    } else if word < 1 << 24 && word % (1 << 12) == 0 {
+        Some(1 << 12 | (word >> 12) as u32)
+    } else {
+        None
+    }
+}
+
+/// Sets the flags for those bits that both have.
+#[inline(always)]
+pub fn test(out: &mut Encoder, width: u8, left: u8, right: u8) {
+    out.three(0x6A00_0000 | wide(width), ZERO, left, right);
+}
+
+/// The same for the low byte.
+#[inline(always)]
+pub fn test_byte(out: &mut Encoder, own: u8) {
+    out.two(0x7200_1C00, ZERO, own);
+}
+
+#[inline(always)]
+pub fn multiply(out: &mut Encoder, width: u8, to: u8, left: u8, right: u8) {
+    multiply_add(out, width, to, left, right, ZERO);
+}
+
+#[inline(always)]
+pub fn multiply_add(out: &mut Encoder, width: u8, to: u8, left: u8, right: u8, more: u8) {
+    out.three(0x1B00_0000 | wide(width) | reg(more) << 10, to, left, right);
+}
+
+/// `from - left * right`.
+#[inline(always)]
+pub fn multiply_sub(out: &mut Encoder, width: u8, to: u8, left: u8, right: u8, from: u8) {
+    out.three(0x1B00_8000 | wide(width) | reg(from) << 10, to, left, right);
+}
+
+#[inline(always)]
+pub fn multiply_high(out: &mut Encoder, is_signed: bool, to: u8, left: u8, right: u8) {
+    out.three(if is_signed { 0x9B40_7C00 } else { 0x9BC0_7C00 }, to, left, right);
+}
+
+/// By zero it gives zero.
+#[inline(always)]
+pub fn divide(out: &mut Encoder, is_signed: bool, width: u8, to: u8, left: u8, right: u8) {
+    out.three(0x1AC0_0800 | wide(width) | (is_signed as u32) << 10, to, left, right);
+}
+
+/// Of the count, only its low five or six bits matter.
+#[inline(always)]
+pub fn shift_by(out: &mut Encoder, operator: u8, width: u8, to: u8, from: u8, count: u8) {
+    let code = match operator {
+        SHL => 0x1AC0_2000,
+        SHR => 0x1AC0_2400,
+        SAR => 0x1AC0_2800,
+        _ => unreachable!(),
+    };
+    out.three(code | wide(width), to, from, count);
+}
+
+#[inline(always)]
+pub fn shift(out: &mut Encoder, operator: u8, width: u8, to: u8, from: u8, count: u8) {
+    let bits = if width == 8 { 64 } else { 32 };
+    match operator {
+        SHL => field(out, false, width, to, from, (bits - count) % bits, bits - 1 - count),
+        SHR => field(out, false, width, to, from, count, bits - 1),
+        SAR => field(out, true, width, to, from, count, bits - 1),
+        _ => unreachable!(),
+    }
+}
+
+/// To the right.
+#[inline(always)]
+pub fn rotate(out: &mut Encoder, width: u8, to: u8, from: u8, count: u8) {
+    let code = if width == 8 { 0x93C0_0000 } else { 0x1380_0000 };
+    out.three(code | (count as u32) << 10, to, from, from);
+}
+
+#[inline(always)]
+fn field(out: &mut Encoder, is_signed: bool, width: u8, to: u8, from: u8, turned: u8, last: u8) {
+    let code = if is_signed { 0x1300_0000 } else { 0x5300_0000 };
+    let whole = if width == 8 { 0x8040_0000 } else { 0 };
+    out.two(code | whole | (turned as u32) << 16 | (last as u32) << 10, to, from);
+}
+
+/// Some bits of a word, with zeros or the sign above them.
+#[inline(always)]
+pub fn extract(out: &mut Encoder, is_signed: bool, to: u8, from: u8, start: u8, bits: u8) {
+    field(out, is_signed, 8, to, from, start, start + bits - 1);
+}
+
+/// The low bits, that far up, with zeros around them.
+#[inline(always)]
+pub fn lift(out: &mut Encoder, to: u8, from: u8, start: u8, bits: u8) {
+    field(out, false, 8, to, from, (64 - start) % 64, bits - 1);
+}
+
+/// Puts the low bits of one register in another that keeps its others.
+#[inline(always)]
+pub fn insert(out: &mut Encoder, to: u8, from: u8, start: u8, bits: u8) {
+    let turned = (64 - start as u32) % 64;
+    out.two(0xB340_0000 | turned << 16 | (bits as u32 - 1) << 10, to, from);
+}
+
+/// From so many low bytes to the whole register.
+#[inline(always)]
+pub fn extend(out: &mut Encoder, to: u8, from: u8, width: u8, is_signed: bool) {
+    if width == 8 {
+        mov(out, 8, to, from);
+    } else if is_signed {
+        field(out, true, 8, to, from, 0, width * 8 - 1);
+    } else if width == 4 {
+        mov(out, 4, to, from);
+    } else {
+        field(out, false, 4, to, from, 0, width * 8 - 1);
+    }
+}
+
+#[inline(always)]
+pub fn leading_zeros(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x5AC0_1000 | wide(width), to, from);
+}
+
+#[inline(always)]
+pub fn reverse_bits(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x5AC0_0000 | wide(width), to, from);
+}
+
+#[inline(always)]
+pub fn swap_bytes(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(if width == 8 { 0xDAC0_0C00 } else { 0x5AC0_0800 }, to, from);
+}
+
+/// The first if the condition holds, or the second.
+#[inline(always)]
+pub fn select(out: &mut Encoder, condition: u8, to: u8, first: u8, second: u8) {
+    out.three(0x9A80_0000 | (condition as u32) << 12, to, first, second);
+}
+
+/// The first if the condition holds, or one more than the second.
+#[inline(always)]
+pub fn select_next(out: &mut Encoder, condition: u8, to: u8, first: u8, second: u8) {
+    out.three(0x9A80_0400 | (condition as u32) << 12, to, first, second);
+}
+
+/// 1 if the condition holds, or 0.
+#[inline(always)]
+pub fn set(out: &mut Encoder, condition: u8, to: u8) {
+    select_next(out, condition ^ 1, to, ZERO, ZERO);
+}
+
+/// Adds the carry of a comparison: one more if the left operand was below the right.
+#[inline(always)]
+pub fn add_borrow(out: &mut Encoder, to: u8, from: u8) {
+    select_next(out, HS, to, from, from);
+}

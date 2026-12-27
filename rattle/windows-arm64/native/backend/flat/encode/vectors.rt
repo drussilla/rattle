@@ -1,0 +1,174 @@
+//! Instructions on the lanes of a vector register. Each constant is an instruction for lanes of one
+//! byte, or for floats of four.
+
+use super::Encoder;
+use flat_ir::*;
+
+// On two vectors.
+pub const VADD: u32 = 0x4E20_8400;
+pub const VSUB: u32 = 0x6E20_8400;
+pub const VMUL: u32 = 0x4E20_9C00;
+pub const CMEQ: u32 = 0x6E20_8C00;
+pub const CMGT: u32 = 0x4E20_3400;
+pub const SMIN: u32 = 0x4E20_6C00;
+pub const SMAX: u32 = 0x4E20_6400;
+pub const UMIN: u32 = 0x6E20_6C00;
+pub const UMAX: u32 = 0x6E20_6400;
+pub const UQADD: u32 = 0x6E20_0C00;
+pub const UQSUB: u32 = 0x6E20_2C00;
+pub const SQADD: u32 = 0x4E20_0C00;
+pub const SQSUB: u32 = 0x4E20_2C00;
+/// Shifts to the left by a signed count, which is the low byte of a lane of the second.
+pub const SSHL: u32 = 0x4E20_4400;
+pub const USHL: u32 = 0x6E20_4400;
+/// The distances between lanes without signs.
+pub const UABD: u32 = 0x6E20_7400;
+/// The low halves' lanes in turns, and then the high halves'.
+pub const ZIP1: u32 = 0x4E00_3800;
+pub const ZIP2: u32 = 0x4E00_7800;
+/// The even lanes of both, and then the odd ones.
+pub const UZP1: u32 = 0x4E00_1800;
+pub const UZP2: u32 = 0x4E00_5800;
+/// Products of twice the size, of the low halves and then of the high ones.
+pub const UMULL: u32 = 0x2E20_C000;
+pub const UMULL2: u32 = 0x6E20_C000;
+pub const SMULL: u32 = 0x0E20_C000;
+pub const SMULL2: u32 = 0x4E20_C000;
+
+// On two vectors, of which each bit counts alone. A width of 1 is right for them.
+pub const VAND: u32 = 0x4E20_1C00;
+/// The first without the bits of the second.
+pub const VBIC: u32 = 0x4E60_1C00;
+pub const VORR: u32 = 0x4EA0_1C00;
+pub const VEOR: u32 = 0x6E20_1C00;
+/// The first where the target has ones, or the second.
+pub const VBSL: u32 = 0x6E60_1C00;
+/// The bytes of the first that the second picks, or zero from 16 on.
+pub const TBL: u32 = 0x4E00_0000;
+
+// On two vectors of floats.
+pub const VFADD: u32 = 0x4E20_D400;
+pub const VFSUB: u32 = 0x4EA0_D400;
+pub const VFMUL: u32 = 0x6E20_DC00;
+pub const VFDIV: u32 = 0x6E20_FC00;
+pub const VFCMEQ: u32 = 0x4E20_E400;
+pub const VFCMGE: u32 = 0x6E20_E400;
+pub const VFCMGT: u32 = 0x6EA0_E400;
+/// Adds the product to the target, rounded once.
+pub const VFMLA: u32 = 0x4E20_CC00;
+
+// On one vector.
+pub const ABS: u32 = 0x4E20_B800;
+pub const NEG: u32 = 0x6E20_B800;
+pub const NOT: u32 = 0x6E20_5800;
+/// How many ones each byte has.
+pub const CNT: u32 = 0x4E20_5800;
+/// Adds neighbors, for half as many lanes.
+pub const UADDLP: u32 = 0x6E20_2800;
+/// The sum of all lanes, in the lowest.
+pub const ADDV: u32 = 0x4E31_B800;
+/// Lanes of twice the size to the low half of the target, or to its high half.
+pub const XTN: u32 = 0x0E21_2800;
+pub const SQXTN: u32 = 0x0E21_4800;
+pub const SQXTN2: u32 = 0x4E21_4800;
+/// From signed lanes to those without signs.
+pub const SQXTUN: u32 = 0x2E21_2800;
+pub const SQXTUN2: u32 = 0x6E21_2800;
+
+// On one vector of floats.
+pub const VFSQRT: u32 = 0x6EA1_F800;
+pub const VFRINTM: u32 = 0x4E21_9800;
+pub const VFRINTP: u32 = 0x4EA1_8800;
+pub const VFRINTZ: u32 = 0x4EA1_9800;
+pub const VSCVTF: u32 = 0x4E21_D800;
+pub const VFCVTZS: u32 = 0x4EA1_B800;
+/// The low two of four bytes to eight, and back. Their width is 8.
+pub const FCVTL: u32 = 0x0E21_7800;
+pub const FCVTN: u32 = 0x0E21_6800;
+
+/// 0 to 3, for lanes of 1 to 8 bytes.
+#[inline(always)]
+fn log(width: u8) -> u32 {
+    width.trailing_zeros() % 4
+}
+
+#[inline(always)]
+pub fn two(out: &mut Encoder, code: u32, width: u8, to: u8, left: u8, right: u8) {
+    out.three(code | log(width) << 22, to, left, right);
+}
+
+#[inline(always)]
+pub fn one(out: &mut Encoder, code: u32, width: u8, to: u8, from: u8) {
+    out.two(code | log(width) << 22, to, from);
+}
+
+#[inline(always)]
+pub fn two_floats(out: &mut Encoder, code: u32, width: u8, to: u8, left: u8, right: u8) {
+    out.three(code | ((width == 8) as u32) << 22, to, left, right);
+}
+
+#[inline(always)]
+pub fn one_float(out: &mut Encoder, code: u32, width: u8, to: u8, from: u8) {
+    out.two(code | ((width == 8) as u32) << 22, to, from);
+}
+
+#[inline(always)]
+pub fn zero(out: &mut Encoder, to: u8) {
+    out.word(0x6F00_E400 | super::reg(to));
+}
+
+/// The low bytes of a word in each lane.
+#[inline(always)]
+pub fn spread(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x4E00_0C00 | (width as u32) << 16, to, from);
+}
+
+/// The lowest lane of a vector in each lane.
+#[inline(always)]
+pub fn spread_lane(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x4E00_0400 | (width as u32) << 16, to, from);
+}
+
+/// Lane 0 or 1 of eight bytes.
+#[inline(always)]
+pub fn get_half(out: &mut Encoder, to: u8, from: u8, lane: u8) {
+    out.two(0x4E08_3C00 | (lane as u32 % 2) << 20, to, from);
+}
+
+#[inline(always)]
+pub fn set_half(out: &mut Encoder, to: u8, lane: u8, from: u8) {
+    out.two(0x4E08_1C00 | (lane as u32 % 2) << 20, to, from);
+}
+
+/// Copies a lane into another vector, which keeps its others.
+#[inline(always)]
+pub fn set_lane(out: &mut Encoder, width: u8, to: u8, lane: u8, from: u8, old: u8) {
+    let width = width as u32;
+    let (lane, old) = ((lane as u32 * 2 + 1) * width % 32, old as u32 * width % 16);
+    out.two(0x6E00_0400 | lane << 16 | old << 11, to, from);
+}
+
+/// Sixteen bytes from byte `skip` on of the two in a row.
+#[inline(always)]
+pub fn skip(out: &mut Encoder, to: u8, low: u8, high: u8, skip: u8) {
+    out.three(0x6E00_0000 | (skip as u32 % 16) << 11, to, low, high);
+}
+
+/// By a constant that is less than the lane's bits. To the right it isn't zero.
+#[inline(always)]
+pub fn shift(out: &mut Encoder, operator: u8, width: u8, to: u8, from: u8, count: u8) {
+    let (bits, count) = (width as u32 * 8, count as u32);
+    let (code, amount) = match operator {
+        SHL => (0x4F00_5400, bits + count),
+        SHR => (0x6F00_0400, 2 * bits - count),
+        SAR => (0x4F00_0400, 2 * bits - count),
+        _ => unreachable!(),
+    };
+    out.two(code | amount << 16, to, from);
+}
+
+/// Signed lanes of the low half to twice their size.
+#[inline(always)]
+pub fn widen(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x0F00_A400 | (width as u32 * 8) << 16, to, from);
+}

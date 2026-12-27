@@ -1,0 +1,87 @@
+//! Instructions on one float, which is the low end of a vector register.
+
+use super::Encoder;
+use flat_ir::*;
+
+pub const FADD: u32 = 0x1E20_2800;
+pub const FSUB: u32 = 0x1E20_3800;
+pub const FMUL: u32 = 0x1E20_0800;
+pub const FDIV: u32 = 0x1E20_1800;
+
+pub const FSQRT: u32 = 0x1E21_C000;
+/// To a whole number: the nearest, and of two the even one.
+pub const FRINTN: u32 = 0x1E24_4000;
+pub const FRINTP: u32 = 0x1E24_C000;
+pub const FRINTM: u32 = 0x1E25_4000;
+pub const FRINTZ: u32 = 0x1E25_C000;
+
+/// Set for floats of eight bytes.
+#[inline(always)]
+fn double(width: u8) -> u32 {
+    if width == 8 { 1 << 22 } else { 0 }
+}
+
+/// Copies all sixteen bytes.
+#[inline(always)]
+pub fn mov(out: &mut Encoder, to: u8, from: u8) {
+    out.three(0x4EA0_1C00, to, from, from);
+}
+
+/// The bits of a word, with zeros above them.
+#[inline(always)]
+pub fn from_word(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(if width == 8 { 0x9E67_0000 } else { 0x1E27_0000 }, to, from);
+}
+
+#[inline(always)]
+pub fn to_word(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(if width == 8 { 0x9E66_0000 } else { 0x1E26_0000 }, to, from);
+}
+
+/// One of `FADD` and those after it.
+#[inline(always)]
+pub fn binary(out: &mut Encoder, code: u32, width: u8, to: u8, left: u8, right: u8) {
+    out.three(code | double(width), to, left, right);
+}
+
+/// One of `FSQRT` and those after it.
+#[inline(always)]
+pub fn unary(out: &mut Encoder, code: u32, width: u8, to: u8, from: u8) {
+    out.two(code | double(width), to, from);
+}
+
+/// From a float of that width to the other.
+#[inline(always)]
+pub fn convert(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(if width == 8 { 0x1E62_4000 } else { 0x1E22_C000 }, to, from);
+}
+
+/// If either is a NaN, then `VS`, `HS`, `NE`, `LT`, `LE` and `HI` hold, and the others don't.
+#[inline(always)]
+pub fn compare(out: &mut Encoder, width: u8, left: u8, right: u8) {
+    out.three(0x1E20_2000 | double(width), 0, left, right);
+}
+
+/// The first if the condition holds, or the second.
+#[inline(always)]
+pub fn select(out: &mut Encoder, condition: u8, width: u8, to: u8, first: u8, second: u8) {
+    out.three(0x1E20_0C00 | double(width) | (condition as u32) << 12, to, first, second);
+}
+
+/// `left * right + more`, rounded once.
+#[inline(always)]
+pub fn multiply_add(out: &mut Encoder, width: u8, to: u8, left: u8, right: u8, more: u8) {
+    out.three(0x1F00_0000 | double(width) | super::reg(more) << 10, to, left, right);
+}
+
+/// From a whole signed word.
+#[inline(always)]
+pub fn from_integer(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x9E22_0000 | double(width), to, from);
+}
+
+/// To a whole signed word, toward zero. What is out of range gives the nearest, and a NaN gives zero.
+#[inline(always)]
+pub fn to_integer(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.two(0x9E38_0000 | double(width), to, from);
+}

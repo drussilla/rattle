@@ -1,0 +1,95 @@
+//! Instructions on the stack, and those that name a symbol or leave.
+
+use super::{EQ, Encoder, GE, GT, HI, HS, LE, LO, LS, LT, NE, VC, VS, words};
+use flat_ir::*;
+use object::{Field, Symbol};
+
+/// It has the thread's block, which Windows keeps there.
+const BLOCK: u32 = 18;
+/// Where the block has the list of the thread locals of each module.
+const LOCALS: u32 = 0x58;
+
+/// The processor's number for one of `flat_ir`'s conditions on words.
+#[inline(always)]
+pub fn condition(it: u8) -> u8 {
+    match it {
+        OVERFLOW => VS,
+        1 => VC,
+        BELOW => LO,
+        ABOVE_OR_EQUAL => HS,
+        EQUAL => EQ,
+        NOT_EQUAL => NE,
+        BELOW_OR_EQUAL => LS,
+        ABOVE => HI,
+        LESS => LT,
+        GREATER_OR_EQUAL => GE,
+        LESS_OR_EQUAL => LE,
+        GREATER => GT,
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+pub fn ret(out: &mut Encoder) {
+    out.word(0xD65F_03C0);
+}
+
+/// Tells the processor that the thread is spinning.
+#[inline(always)]
+pub fn pause(out: &mut Encoder) {
+    out.word(0xD503_203F);
+}
+
+#[inline(always)]
+pub fn trap(out: &mut Encoder) {
+    out.word(0xD420_0020);
+}
+
+#[inline(always)]
+pub fn call_register(out: &mut Encoder, own: u8) {
+    out.two(0xD63F_0000, 0, own);
+}
+
+#[inline(always)]
+pub fn jump_to_register(out: &mut Encoder, own: u8) {
+    out.two(0xD61F_0000, 0, own);
+}
+
+/// Jumps as many entries into what follows as `index` says.
+pub fn enter_table(out: &mut Encoder, index: u8, scratch: u8) {
+    out.word(0x1000_0060 | super::reg(scratch));
+    words::alu_shifted(out, ADD, 8, scratch, scratch, index, 2);
+    jump_to_register(out, scratch);
+}
+
+#[inline(always)]
+pub fn call_symbol(out: &mut Encoder, symbol: Symbol) {
+    out.refer(Field::Near, symbol);
+    out.word(0x9400_0000);
+}
+
+#[inline(always)]
+pub fn jump_to_symbol(out: &mut Encoder, symbol: Symbol) {
+    out.refer(Field::Near, symbol);
+    out.word(0x1400_0000);
+}
+
+/// The page, and then the place in it.
+#[inline(always)]
+pub fn address_of(out: &mut Encoder, to: u8, symbol: Symbol) {
+    out.refer(Field::Address(to), symbol);
+    out.word(0x9000_0000 | super::reg(to));
+    out.two(0x9100_0000, to, to);
+}
+
+/// Of the thread's copy. The linker fills in the place of the module's number, which the second
+/// and third instruction read, and that of the symbol among the thread locals.
+pub fn local_address_of(out: &mut Encoder, to: u8, symbol: Symbol) {
+    out.refer(Field::Address(to), symbol);
+    out.word(0xF940_0000 | LOCALS / 8 << 10 | BLOCK << 5 | 16);
+    out.word(0x9000_0011);
+    out.word(0xB940_0231);
+    out.word(0xF871_7A10);
+    out.two(0x9140_0000, to, 16);
+    out.two(0x9100_0000, to, to);
+}

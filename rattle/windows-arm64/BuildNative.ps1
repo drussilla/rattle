@@ -22,6 +22,7 @@ $rattle = (Resolve-Path "$win/..").Path
 . "$win/stage0/BootstrapSources.ps1"
 . "$win/native/Library.ps1"
 . "$win/native/Compiler.ps1"
+. "$win/native/Backend.ps1"
 $Source = (Resolve-Path -LiteralPath $Source).Path
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Directory, $PWD.Path)).FullName
@@ -54,13 +55,18 @@ $roots = @{}
 $windows = New-WindowsLibrary "$win/build/native/library"
 foreach ($label in $windows.Keys) { $roots[$label] = Get-ShortPath $windows[$label] }
 $codegen = 'compiler/backend/codegen'
-if ($Crate -like 'compiler/*') {
+if ($Crate -match '^(compiler|windows)/') {
     $replaced = Get-ReplacedDependencies
     $stand = New-WindowsCodegen "$win/build/native/codegen"
     Copy-ForNative "$stand/lib.rt" "$stand/lib.rt"
     $roots[$codegen] = Get-ShortPath "$stand/lib.rt"
     $changed = New-WindowsCompiler "$win/build/native/compiler"
     foreach ($label in $changed.Keys) { $roots[$label] = Get-ShortPath $changed[$label] }
+    if ($Crate -like 'windows/*') {
+        $backend = New-WindowsBackend "$win/build/native/backend"
+        foreach ($label in $backend.Roots.Keys) { $roots[$label] = Get-ShortPath $backend.Roots[$label] }
+        foreach ($label in $backend.Dependencies.Keys) { $replaced[$label] = $backend.Dependencies[$label] }
+    }
 }
 $ordered = [ordered]@{}
 foreach ($label in @('library/std') + $Crate) {

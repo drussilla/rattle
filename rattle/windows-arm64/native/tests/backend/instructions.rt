@@ -1,0 +1,613 @@
+//! Prints what the encoder gives for each instruction: its words, and what clang's assembler has to
+//! make the same words from. TestBackend.ps1 compares them.
+
+use encoder::encode::memory::{Address, NO_INDEX, at};
+use encoder::encode::{Encoder, control, floats, memory, vectors, words};
+use flat_ir::*;
+
+const V: u8 = 32;
+
+fn main() {
+    let mut it = Printer { out: Encoder::new(), count: 0 };
+    constants(&mut it);
+    patterns(&mut it);
+    arithmetic(&mut it);
+    bits(&mut it);
+    choices(&mut it);
+    addresses(&mut it);
+    pairs(&mut it);
+    atomics(&mut it);
+    scalars(&mut it);
+    lanes(&mut it);
+    leaving(&mut it);
+    jumps(&mut it);
+}
+
+#[derive(Drop)]
+struct Printer {
+    out: Encoder,
+    count: u32,
+}
+
+impl Printer {
+    /// Several instructions have a `;` between them.
+    fn is(&mut self, text: &str) {
+        let Some(code) = self.out.finish() else {
+            panic!("no code for {text}");
+        };
+        let bytes = code.bytes();
+        let mut line = String::new();
+        for at in 0..bytes.len() / 4 {
+            let word = u32::from_le_bytes([bytes[at * 4], bytes[at * 4 + 1], bytes[at * 4 + 2], bytes[at * 4 + 3]]);
+            line.push_str(&format!("{word:08x} "));
+        }
+        println!("{line}| {text}");
+        self.out.clear();
+        self.count += 1;
+    }
+}
+
+fn constants(it: &mut Printer) {
+    let some: [(u64, &str); 16] = [
+        (0, "mov w3, #0"),
+        (1, "mov w3, #1"),
+        (0xFFFF, "mov w3, #0xffff"),
+        (0x1_0000, "mov w3, #0x10000"),
+        (0x1234_5678, "movz w3, #0x5678; movk w3, #0x1234, lsl #16"),
+        (0xFFFF_FFFF, "mov w3, #-1"),
+        (0xFFFF_1234, "mov w3, #0xffff1234"),
+        (0x5555_5555, "orr w3, wzr, #0x55555555"),
+        (u64::MAX, "mov x3, #-1"),
+        (0xFFFF_FFFF_FFFF_0000, "movn x3, #0xffff"),
+        (0xFFFF_FFFF_1234_FFFF, "movn x3, #0xedcb, lsl #16"),
+        (0x5555_5555_5555_5555, "orr x3, xzr, #0x5555555555555555"),
+        (0xFFFF_0000_0000_1234, "movz x3, #0x1234; movk x3, #0xffff, lsl #48"),
+        (0xFFFF_1234_FFFF_5678, "movn x3, #0xa987; movk x3, #0x1234, lsl #32"),
+        (0x1234_5678_9ABC_DEF0, "movz x3, #0xdef0; movk x3, #0x9abc, lsl #16; movk x3, #0x5678, lsl #32; movk x3, #0x1234, lsl #48"),
+        (0x8000_0000_0000_0000, "movz x3, #0x8000, lsl #48"),
+    ];
+    for (word, text) in some {
+        words::constant(&mut it.out, 3, word);
+        it.is(text);
+    }
+}
+
+/// Every pattern of ones, and words that have none.
+fn patterns(it: &mut Printer) {
+    let mut all = Vec::new();
+    let mut size = 2u32;
+    while size <= 64 {
+        for ones in 1..size {
+            let run = u64::MAX >> (64 - ones);
+            for turned in 0..size {
+                let mut word = 0u64;
+                let mut start = 0;
+                while start < 64 {
+                    word |= run << start;
+                    start += size;
+                }
+                all.push(word.rotate_right(turned));
+            }
+        }
+        size *= 2;
+    }
+    // Turning a pattern of fewer than 64 bits by less than its size gives no other twice.
+    all.sort();
+    assert!(all.len() == 5334, "{} patterns", all.len());
+    for word in all.iter() {
+        assert!(words::immediate(&mut it.out, AND, 8, 1, 2, *word), "{word:#x} is refused");
+        it.is(&format!("and x1, x2, #{word:#x}"));
+        let low = word & 0xFFFF_FFFF;
+        if low == word >> 32 {
+            assert!(words::immediate(&mut it.out, XOR, 4, 1, 2, low), "{low:#x} is refused");
+            it.is(&format!("eor w1, w2, #{low:#x}"));
+        }
+        // Its neighbors are patterns only if they are in the list.
+        for bit in 0..64 {
+            let other = word ^ 1 << bit;
+            let is_there = all.binary_search(&other).is_ok();
+            assert!(words::logical_immediate(other, 8).is_some() == is_there, "{other:#x}");
+        }
+    }
+    for word in [0, u64::MAX] {
+        assert!(words::logical_immediate(word, 8).is_none());
+        assert!(words::logical_immediate(word & 0xFFFF_FFFF, 4).is_none());
+    }
+}
+
+fn arithmetic(it: &mut Printer) {
+    let names = [(ADD, "add"), (SUB, "sub"), (AND, "and"), (OR, "orr"), (XOR, "eor")];
+    for (operator, name) in names {
+        words::alu(&mut it.out, operator, 8, 0, 15, 30);
+        it.is(&format!("{name} x0, x15, x30"));
+        words::alu(&mut it.out, operator, 4, 28, 1, 31);
+        it.is(&format!("{name} w28, w1, wzr"));
+        words::alu_shifted(&mut it.out, operator, 8, 9, 10, 11, 63);
+        it.is(&format!("{name} x9, x10, x11, lsl #63"));
+    }
+    words::alu(&mut it.out, CMP, 8, 5, 6, 7);
+    it.is("cmp x6, x7");
+    words::alu_shifted(&mut it.out, CMP, 4, 5, 6, 7, 24);
+    it.is("cmp w6, w7, lsl #24");
+    words::add_to_stack(&mut it.out, 16, 31, 5, 3);
+    it.is("add x16, sp, x5, uxtx #3");
+    let some: [(u8, u8, u64, &str); 12] = [
+        (ADD, 8, 1, "add x1, x2, #1"),
+        (ADD, 8, 4095, "add x1, x2, #4095"),
+        (ADD, 8, 4096, "add x1, x2, #1, lsl #12"),
+        (ADD, 4, 0xFFF000, "add w1, w2, #4095, lsl #12"),
+        (ADD, 8, 1u64.wrapping_neg(), "sub x1, x2, #1"),
+        (ADD, 4, 0xFFFF_FFFF, "sub w1, w2, #1"),
+        (SUB, 8, 8, "sub x1, x2, #8"),
+        (SUB, 8, 8u64.wrapping_neg(), "add x1, x2, #8"),
+        (CMP, 8, 0, "cmp x2, #0"),
+        (CMP, 4, 77, "cmp w2, #77"),
+        (CMP, 8, 77u64.wrapping_neg(), "cmn x2, #77"),
+        (OR, 8, 0xFF, "orr x1, x2, #0xff"),
+    ];
+    for (operator, width, word, text) in some {
+        assert!(words::immediate(&mut it.out, operator, width, 1, 2, word), "{text}");
+        it.is(text);
+    }
+    words::immediate(&mut it.out, SUB, 8, 31, 31, 64);
+    it.is("sub sp, sp, #64");
+    for word in [4097, 1 << 24, u64::MAX >> 1] {
+        assert!(!words::immediate(&mut it.out, ADD, 8, 1, 2, word), "{word}");
+    }
+    words::test(&mut it.out, 8, 3, 4);
+    it.is("tst x3, x4");
+    words::test_byte(&mut it.out, 3);
+    it.is("tst w3, #0xff");
+    words::multiply(&mut it.out, 8, 1, 2, 3);
+    it.is("mul x1, x2, x3");
+    words::multiply_add(&mut it.out, 4, 1, 2, 3, 4);
+    it.is("madd w1, w2, w3, w4");
+    words::multiply_sub(&mut it.out, 8, 1, 2, 3, 4);
+    it.is("msub x1, x2, x3, x4");
+    words::multiply_high(&mut it.out, true, 1, 2, 3);
+    it.is("smulh x1, x2, x3");
+    words::multiply_high(&mut it.out, false, 1, 2, 3);
+    it.is("umulh x1, x2, x3");
+    words::divide(&mut it.out, true, 8, 1, 2, 3);
+    it.is("sdiv x1, x2, x3");
+    words::divide(&mut it.out, false, 4, 1, 2, 3);
+    it.is("udiv w1, w2, w3");
+}
+
+fn bits(it: &mut Printer) {
+    for (operator, name) in [(SHL, "lsl"), (SHR, "lsr"), (SAR, "asr")] {
+        words::shift_by(&mut it.out, operator, 8, 1, 2, 3);
+        it.is(&format!("{name} x1, x2, x3"));
+        words::shift_by(&mut it.out, operator, 4, 1, 2, 3);
+        it.is(&format!("{name} w1, w2, w3"));
+        for count in 1..64u8 {
+            words::shift(&mut it.out, operator, 8, 1, 2, count);
+            it.is(&format!("{name} x1, x2, #{count}"));
+            if count < 32 {
+                words::shift(&mut it.out, operator, 4, 1, 2, count);
+                it.is(&format!("{name} w1, w2, #{count}"));
+            }
+        }
+    }
+    words::rotate(&mut it.out, 8, 1, 2, 63);
+    it.is("ror x1, x2, #63");
+    words::rotate(&mut it.out, 4, 1, 2, 31);
+    it.is("ror w1, w2, #31");
+    for (start, count) in [(0u8, 1u8), (0, 63), (8, 24), (56, 8), (63, 1)] {
+        words::extract(&mut it.out, false, 1, 2, start, count);
+        it.is(&format!("ubfx x1, x2, #{start}, #{count}"));
+        words::extract(&mut it.out, true, 1, 2, start, count);
+        it.is(&format!("sbfx x1, x2, #{start}, #{count}"));
+        words::lift(&mut it.out, 1, 2, start, count);
+        it.is(&format!("ubfiz x1, x2, #{start}, #{count}"));
+        words::insert(&mut it.out, 1, 2, start, count);
+        it.is(&format!("bfi x1, x2, #{start}, #{count}"));
+    }
+    let extends = [
+        (1, false, "uxtb w1, w2"),
+        (2, false, "uxth w1, w2"),
+        (4, false, "mov w1, w2"),
+        (8, false, "mov x1, x2"),
+        (1, true, "sxtb x1, w2"),
+        (2, true, "sxth x1, w2"),
+        (4, true, "sxtw x1, w2"),
+        (8, true, "mov x1, x2"),
+    ];
+    for (width, is_signed, text) in extends {
+        words::extend(&mut it.out, 1, 2, width, is_signed);
+        it.is(text);
+    }
+    words::leading_zeros(&mut it.out, 8, 1, 2);
+    it.is("clz x1, x2");
+    words::leading_zeros(&mut it.out, 4, 1, 2);
+    it.is("clz w1, w2");
+    words::reverse_bits(&mut it.out, 8, 1, 2);
+    it.is("rbit x1, x2");
+    words::reverse_bits(&mut it.out, 4, 1, 2);
+    it.is("rbit w1, w2");
+    words::swap_bytes(&mut it.out, 8, 1, 2);
+    it.is("rev x1, x2");
+    words::swap_bytes(&mut it.out, 4, 1, 2);
+    it.is("rev w1, w2");
+}
+
+fn choices(it: &mut Printer) {
+    let names = [
+        (OVERFLOW, "vs"),
+        (BELOW, "lo"),
+        (ABOVE_OR_EQUAL, "hs"),
+        (EQUAL, "eq"),
+        (NOT_EQUAL, "ne"),
+        (BELOW_OR_EQUAL, "ls"),
+        (ABOVE, "hi"),
+        (LESS, "lt"),
+        (GREATER_OR_EQUAL, "ge"),
+        (LESS_OR_EQUAL, "le"),
+        (GREATER, "gt"),
+    ];
+    for (condition, name) in names {
+        let condition = control::condition(condition);
+        words::select(&mut it.out, condition, 1, 2, 3);
+        it.is(&format!("csel x1, x2, x3, {name}"));
+        words::set(&mut it.out, condition, 9);
+        it.is(&format!("cset x9, {name}"));
+        floats::select(&mut it.out, condition, 8, V + 1, V + 2, V + 3);
+        it.is(&format!("fcsel d1, d2, d3, {name}"));
+    }
+    words::select_next(&mut it.out, control::condition(EQUAL), 1, 2, 3);
+    it.is("csinc x1, x2, x3, eq");
+    words::add_borrow(&mut it.out, 1, 2);
+    it.is("cinc x1, x2, lo");
+}
+
+fn addresses(it: &mut Printer) {
+    let near = |base: u8, index: u8, scale: u8, offset: u32| Address { base, index, scale, offset };
+    let loads = [(1u8, "ldrb w1"), (2, "ldrh w1"), (4, "ldr w1"), (8, "ldr x1")];
+    let signed = [(1u8, "ldrsb x1"), (2, "ldrsh x1"), (4, "ldrsw x1"), (8, "ldr x1")];
+    let stores = [(1u8, "strb w1"), (2, "strh w1"), (4, "str w1"), (8, "str x1")];
+    let vectors = [(4u8, "s1"), (8, "d1"), (16, "q1")];
+    for (width, name) in vectors {
+        for (address, text) in [
+            (at(31, 4095 * width as u32), format!("[sp, #{}]", 4095 * width as u32)),
+            (at(2, 1), String::from("[x2, #1]")),
+            (near(2, 3, width.trailing_zeros() as u8, 0), format!("[x2, x3, lsl #{}]", width.trailing_zeros())),
+        ] {
+            assert!(memory::is_near(address, width));
+            memory::load_float(&mut it.out, width, V + 1, address);
+            it.is(&format!("ldr {name}, {text}"));
+            memory::store_float(&mut it.out, width, V + 1, address);
+            it.is(&format!("str {name}, {text}"));
+        }
+    }
+    for index in 0..4 {
+        let width = loads[index].0;
+        let most = 4095 * width as u32;
+        let mut places = Vec::new();
+        places.push((at(2, 0), String::from("[x2]")));
+        places.push((at(31, most), format!("[sp, #{most}]")));
+        places.push((at(2, 256u32.wrapping_neg()), String::from("[x2, #-256]")));
+        places.push((near(2, 3, 0, 0), String::from("[x2, x3]")));
+        if width > 1 {
+            places.push((at(2, 255), String::from("[x2, #255]")));
+            places.push((near(31, 3, index as u8, 0), format!("[sp, x3, lsl #{index}]")));
+        }
+        for (address, text) in places.iter() {
+            assert!(memory::is_near(*address, width), "{text}");
+            memory::load(&mut it.out, width, 1, *address, false);
+            it.is(&format!("{}, {text}", loads[index].1));
+            memory::load(&mut it.out, width, 1, *address, true);
+            it.is(&format!("{}, {text}", signed[index].1));
+            memory::store(&mut it.out, width, 1, *address);
+            it.is(&format!("{}, {text}", stores[index].1));
+        }
+        for far in [at(2, most + width as u32), at(2, 257u32.wrapping_neg()), near(2, 3, 0, 8), near(2, 3, 4, 0)] {
+            assert!(!memory::is_near(far, width));
+        }
+    }
+    let far = [
+        (at(2, 8), "add x16, x2, #8"),
+        (at(31, 8u32.wrapping_neg()), "sub x16, sp, #8"),
+        (at(31, 0x12_3456), "add x16, sp, #0x123, lsl #12; add x16, x16, #0x456"),
+        (at(2, 0x12_3456u32.wrapping_neg()), "sub x16, x2, #0x123, lsl #12; sub x16, x16, #0x456"),
+        (at(31, 0x1234_5678), "movz w16, #0x5678; movk w16, #0x1234, lsl #16; add x16, sp, x16, uxtx"),
+        (at(16, 0x1000_0000), "movz w17, #0x1000, lsl #16; add x16, x16, x17, uxtx"),
+        (near(2, 3, 4, 0), "add x16, x2, x3, lsl #4"),
+        (near(31, 3, 2, 4), "add x16, sp, x3, uxtx #2; add x16, x16, #4"),
+        (near(2, 16, 0, 0x100_1000), "add x16, x2, x16; movz w17, #0x1000; movk w17, #0x100, lsl #16; add x16, x16, x17, uxtx"),
+    ];
+    for (address, text) in far {
+        memory::point(&mut it.out, 16, address);
+        it.is(text);
+    }
+    memory::point(&mut it.out, 17, at(17, 0x7000_0000));
+    it.is("movz w16, #0x7000, lsl #16; add x17, x17, x16, uxtx");
+    assert!(memory::reach(&mut it.out, at(3, 8), 8, 16).base == 3);
+    let there = memory::reach(&mut it.out, at(3, 1 << 20), 8, 16);
+    assert!(there.base == 16 && there.offset == 0 && there.index == NO_INDEX);
+    it.is("add x16, x3, #0x100, lsl #12");
+}
+
+fn pairs(it: &mut Printer) {
+    memory::store_pair(&mut it.out, 19, 30, 31, 504);
+    it.is("stp x19, x30, [sp, #504]");
+    memory::load_pair(&mut it.out, 19, 31, 2, 512u32.wrapping_neg());
+    it.is("ldp x19, xzr, [x2, #-512]");
+    memory::push_pair(&mut it.out, 30, 19, 96);
+    it.is("stp x30, x19, [sp, #-96]!");
+    memory::pop_pair(&mut it.out, 30, 19, 96);
+    it.is("ldp x30, x19, [sp], #96");
+}
+
+fn atomics(it: &mut Printer) {
+    for (width, end, name) in [(1, "b", "w1"), (2, "h", "w1"), (4, "", "w1"), (8, "", "x1")] {
+        memory::sync(&mut it.out, ATOMIC_LOAD, width, 1, 31);
+        it.is(&format!("ldar{end} {name}, [sp]"));
+        memory::sync(&mut it.out, ATOMIC_STORE, width, 1, 2);
+        it.is(&format!("stlr{end} {name}, [x2]"));
+        memory::sync(&mut it.out, SWAP, width, 1, 2);
+        it.is(&format!("swpal{end} {name}, {name}, [x2]"));
+        memory::sync(&mut it.out, FETCH_ADD, width, 1, 2);
+        it.is(&format!("ldaddal{end} {name}, {name}, [x2]"));
+        let new = if width == 8 { "x3" } else { "w3" };
+        memory::compare_swap(&mut it.out, width, 1, 3, 2);
+        it.is(&format!("casal{end} {name}, {new}, [x2]"));
+    }
+}
+
+fn scalars(it: &mut Printer) {
+    floats::mov(&mut it.out, V + 31, V);
+    it.is("mov v31.16b, v0.16b");
+    for (width, f, r) in [(4, "s", "w"), (8, "d", "x")] {
+        floats::from_word(&mut it.out, width, V + 1, 2);
+        it.is(&format!("fmov {f}1, {r}2"));
+        floats::to_word(&mut it.out, width, 1, V + 2);
+        it.is(&format!("fmov {r}1, {f}2"));
+        for (code, name) in [(floats::FADD, "fadd"), (floats::FSUB, "fsub"), (floats::FMUL, "fmul"), (floats::FDIV, "fdiv")] {
+            floats::binary(&mut it.out, code, width, V + 1, V + 2, V + 3);
+            it.is(&format!("{name} {f}1, {f}2, {f}3"));
+        }
+        for (code, name) in [
+            (floats::FSQRT, "fsqrt"),
+            (floats::FRINTN, "frintn"),
+            (floats::FRINTP, "frintp"),
+            (floats::FRINTM, "frintm"),
+            (floats::FRINTZ, "frintz"),
+        ] {
+            floats::unary(&mut it.out, code, width, V + 1, V + 2);
+            it.is(&format!("{name} {f}1, {f}2"));
+        }
+        floats::compare(&mut it.out, width, V + 1, V + 2);
+        it.is(&format!("fcmp {f}1, {f}2"));
+        floats::multiply_add(&mut it.out, width, V + 1, V + 2, V + 3, V + 4);
+        it.is(&format!("fmadd {f}1, {f}2, {f}3, {f}4"));
+        floats::from_integer(&mut it.out, width, V + 1, 2);
+        it.is(&format!("scvtf {f}1, x2"));
+        floats::to_integer(&mut it.out, width, 1, V + 2);
+        it.is(&format!("fcvtzs x1, {f}2"));
+    }
+    floats::convert(&mut it.out, 4, V + 1, V + 2);
+    it.is("fcvt d1, s2");
+    floats::convert(&mut it.out, 8, V + 1, V + 2);
+    it.is("fcvt s1, d2");
+}
+
+/// Its lanes, for a full vector and for half of one.
+fn shape(width: u8) -> (&'static str, &'static str) {
+    match width {
+        1 => ("16b", "8b"),
+        2 => ("8h", "4h"),
+        4 => ("4s", "2s"),
+        _ => ("2d", "1d"),
+    }
+}
+
+fn lanes(it: &mut Printer) {
+    use encoder::encode::vectors::*;
+    let two = [
+        (VADD, "add", 8),
+        (VSUB, "sub", 8),
+        (VMUL, "mul", 4),
+        (CMEQ, "cmeq", 8),
+        (CMGT, "cmgt", 8),
+        (SMIN, "smin", 4),
+        (SMAX, "smax", 4),
+        (UMIN, "umin", 4),
+        (UMAX, "umax", 4),
+        (UQADD, "uqadd", 8),
+        (UQSUB, "uqsub", 8),
+        (SQADD, "sqadd", 8),
+        (SQSUB, "sqsub", 8),
+        (SSHL, "sshl", 8),
+        (USHL, "ushl", 8),
+        (UABD, "uabd", 4),
+        (ZIP1, "zip1", 8),
+        (ZIP2, "zip2", 8),
+        (UZP1, "uzp1", 8),
+        (UZP2, "uzp2", 8),
+        (VAND, "and", 1),
+        (VBIC, "bic", 1),
+        (VORR, "orr", 1),
+        (VEOR, "eor", 1),
+        (VBSL, "bsl", 1),
+    ];
+    for width in [1u8, 2, 4, 8] {
+        let (full, half) = shape(width);
+        for (code, name, most) in two {
+            if width <= most {
+                vectors::two(&mut it.out, code, width, V + 1, V + 2, V + 31);
+                it.is(&format!("{name} v1.{full}, v2.{full}, v31.{full}"));
+            }
+        }
+        vectors::one(&mut it.out, ABS, width, V + 1, V + 2);
+        it.is(&format!("abs v1.{full}, v2.{full}"));
+        vectors::one(&mut it.out, NEG, width, V + 1, V + 2);
+        it.is(&format!("neg v1.{full}, v2.{full}"));
+        let (r, top) = (if width == 8 { "x" } else { "w" }, 15 / width);
+        let letter = &full[full.len() - 1..];
+        spread(&mut it.out, width, V + 1, 2);
+        it.is(&format!("dup v1.{full}, {r}2"));
+        spread_lane(&mut it.out, width, V + 1, V + 2);
+        it.is(&format!("dup v1.{full}, v2.{letter}[0]"));
+        set_lane(&mut it.out, width, V + 1, top, V + 2, 0);
+        it.is(&format!("mov v1.{letter}[{top}], v2.{letter}[0]"));
+        set_lane(&mut it.out, width, V + 1, 0, V + 2, top);
+        it.is(&format!("mov v1.{letter}[0], v2.{letter}[{top}]"));
+        for count in [1, width * 8 - 1] {
+            for (operator, name) in [(SHL, "shl"), (SHR, "ushr"), (SAR, "sshr")] {
+                shift(&mut it.out, operator, width, V + 1, V + 2, count);
+                it.is(&format!("{name} v1.{full}, v2.{full}, #{count}"));
+            }
+        }
+        shift(&mut it.out, SHL, width, V + 1, V + 2, 0);
+        it.is(&format!("shl v1.{full}, v2.{full}, #0"));
+        if width < 8 {
+            let (wide, _) = shape(width * 2);
+            for (code, name, from) in [(UMULL, "umull", half), (UMULL2, "umull2", full), (SMULL, "smull", half), (SMULL2, "smull2", full)] {
+                vectors::two(&mut it.out, code, width, V + 1, V + 2, V + 3);
+                it.is(&format!("{name} v1.{wide}, v2.{from}, v3.{from}"));
+            }
+            for (code, name, to) in [
+                (XTN, "xtn", half),
+                (SQXTN, "sqxtn", half),
+                (SQXTN2, "sqxtn2", full),
+                (SQXTUN, "sqxtun", half),
+                (SQXTUN2, "sqxtun2", full),
+            ] {
+                vectors::one(&mut it.out, code, width, V + 1, V + 2);
+                it.is(&format!("{name} v1.{to}, v2.{wide}"));
+            }
+            vectors::one(&mut it.out, UADDLP, width, V + 1, V + 2);
+            it.is(&format!("uaddlp v1.{wide}, v2.{full}"));
+            widen(&mut it.out, width, V + 1, V + 2);
+            it.is(&format!("sxtl v1.{wide}, v2.{half}"));
+        }
+        if width < 4 {
+            vectors::one(&mut it.out, ADDV, width, V + 1, V + 2);
+            it.is(&format!("addv {letter}1, v2.{full}"));
+        }
+    }
+    vectors::one(&mut it.out, NOT, 1, V + 1, V + 2);
+    it.is("mvn v1.16b, v2.16b");
+    vectors::one(&mut it.out, CNT, 1, V + 1, V + 2);
+    it.is("cnt v1.16b, v2.16b");
+    vectors::two(&mut it.out, TBL, 1, V + 1, V + 2, V + 3);
+    it.is("tbl v1.16b, {v2.16b}, v3.16b");
+    zero(&mut it.out, V + 31);
+    it.is("movi v31.2d, #0");
+    skip(&mut it.out, V + 1, V + 2, V + 3, 15);
+    it.is("ext v1.16b, v2.16b, v3.16b, #15");
+    for lane in 0..2 {
+        get_half(&mut it.out, 1, V + 2, lane);
+        it.is(&format!("mov x1, v2.d[{lane}]"));
+        set_half(&mut it.out, V + 1, lane, 2);
+        it.is(&format!("mov v1.d[{lane}], x2"));
+    }
+    for (width, full) in [(4, "4s"), (8, "2d")] {
+        for (code, name) in [
+            (VFADD, "fadd"),
+            (VFSUB, "fsub"),
+            (VFMUL, "fmul"),
+            (VFDIV, "fdiv"),
+            (VFCMEQ, "fcmeq"),
+            (VFCMGE, "fcmge"),
+            (VFCMGT, "fcmgt"),
+            (VFMLA, "fmla"),
+        ] {
+            two_floats(&mut it.out, code, width, V + 1, V + 2, V + 3);
+            it.is(&format!("{name} v1.{full}, v2.{full}, v3.{full}"));
+        }
+        for (code, name) in [
+            (VFSQRT, "fsqrt"),
+            (VFRINTM, "frintm"),
+            (VFRINTP, "frintp"),
+            (VFRINTZ, "frintz"),
+            (VSCVTF, "scvtf"),
+            (VFCVTZS, "fcvtzs"),
+        ] {
+            one_float(&mut it.out, code, width, V + 1, V + 2);
+            it.is(&format!("{name} v1.{full}, v2.{full}"));
+        }
+    }
+    one_float(&mut it.out, FCVTL, 8, V + 1, V + 2);
+    it.is("fcvtl v1.2d, v2.2s");
+    one_float(&mut it.out, FCVTN, 8, V + 1, V + 2);
+    it.is("fcvtn v1.2s, v2.2d");
+}
+
+fn leaving(it: &mut Printer) {
+    use object::{Runtime, Symbol};
+    let symbol = Symbol::Runtime(Runtime::Panic);
+    control::ret(&mut it.out);
+    it.is("ret");
+    control::pause(&mut it.out);
+    it.is("yield");
+    control::trap(&mut it.out);
+    it.is("brk #1");
+    control::call_register(&mut it.out, 9);
+    it.is("blr x9");
+    control::jump_to_register(&mut it.out, 9);
+    it.is("br x9");
+    control::enter_table(&mut it.out, 16, 17);
+    it.is("adr x17, #12; add x17, x17, x16, lsl #2; br x17");
+    // The linker fills in the rest of these.
+    control::call_symbol(&mut it.out, symbol);
+    it.is("bl #0");
+    control::jump_to_symbol(&mut it.out, symbol);
+    it.is("b #0");
+    control::address_of(&mut it.out, 5, symbol);
+    it.is("adrp x5, #0; add x5, x5, #0");
+    control::local_address_of(&mut it.out, 5, symbol);
+    it.is("ldr x16, [x18, #0x58]; adrp x17, #0; ldr w17, [x17]; ldr x16, [x16, x17, lsl #3]; add x5, x16, #0, lsl #12; add x5, x5, #0");
+}
+
+/// A function of so many instructions, which go forward and back over all of it.
+fn jumps(it: &mut Printer) {
+    use encoder::encode::{ALWAYS, ENTRY, EQ, LT};
+    it.out.jump(LT, 0);
+    words::mov(&mut it.out, 8, 1, 2);
+    it.out.jump_if_zero(true, 4, 7, 1);
+    it.out.bind(0);
+    it.out.jump_if_zero(false, 8, 30, 0);
+    words::mov(&mut it.out, 8, 3, 4);
+    it.out.bind(1);
+    control::ret(&mut it.out);
+    it.is("b.lt #12; mov x1, x2; cbz w7, #12; cbnz x30, #0; mov x3, x4; ret");
+    // A jump to what follows has no code, except in a table.
+    it.out.jump(ALWAYS, 0);
+    it.out.bind(0);
+    it.out.jump(ENTRY, 1);
+    it.out.jump(ENTRY, 1);
+    it.out.bind(1);
+    control::ret(&mut it.out);
+    it.is("b #8; b #4; ret");
+
+    // Clang doesn't see this one, since it has 300,000 instructions.
+    it.out.bind(0);
+    it.out.jump(EQ, 1);
+    it.out.jump_if_zero(true, 8, 5, 1);
+    for _ in 0..300_000 {
+        words::mov(&mut it.out, 8, 1, 2);
+    }
+    it.out.jump_if_zero(false, 4, 6, 0);
+    it.out.jump(LT, 0);
+    it.out.bind(1);
+    control::ret(&mut it.out);
+    let Some(code) = it.out.finish() else {
+        panic!("no code");
+    };
+    it.out.clear();
+    let bytes = code.bytes();
+    let word = |at: usize| u32::from_le_bytes([bytes[at * 4], bytes[at * 4 + 1], bytes[at * 4 + 2], bytes[at * 4 + 3]]);
+    let end = bytes.len() / 4;
+    assert!(end == 300_009, "{end}");
+    // Each is the opposite over the jump itself.
+    let wanted = [(0, 0x5400_0041), (1, 0x1400_0000 | 300_007), (2, 0xB500_0045), (3, 0x1400_0000 | 300_005)];
+    for (at, it) in wanted {
+        assert!(word(at) == it, "{:#x} at {at}", word(at));
+    }
+    let back = |count: usize| 0x1400_0000 | 0x3FF_FFFF & (count as u32).wrapping_neg();
+    let wanted = [(300_004, 0x3400_0046), (300_005, back(300_005)), (300_006, 0x5400_004A), (300_007, back(300_007))];
+    for (at, it) in wanted {
+        assert!(word(at) == it, "{:#x} at {at}", word(at));
+    }
+}

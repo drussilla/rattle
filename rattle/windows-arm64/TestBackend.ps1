@@ -1,0 +1,68 @@
+#requires -Version 7.4
+# Test the back end in native/backend. Compiler is a rattle-build for Windows.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Compiler,
+    # Names from native/tests/backend, without .rt.
+    [string[]]$Only
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+Set-StrictMode -Version Latest
+. "$PSScriptRoot/Tools.ps1"
+$Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+$tests = "$PSScriptRoot/native/tests/backend"
+$root = "$PSScriptRoot/build/native/backend-tests"
+$codegen = 'compiler/backend/codegen'
+
+function Build-Test([string]$Name, [string[]]$Crate = @()) {
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -Crate $Crate -Directory "$root/$Name" 6>"$root/$Name.log"
+    $built.Executable
+}
+
+# The words of the .text section of an object file.
+function Read-Text([string]$Object) {
+    $bytes = [IO.File]::ReadAllBytes($Object)
+    $sections = [BitConverter]::ToUInt16($bytes, 2)
+    for ($at = 20; $sections--; $at += 40) {
+        if ([Text.Encoding]::ASCII.GetString($bytes, $at, 8).TrimEnd([char]0) -cne '.text') { continue }
+        $size, $start = [BitConverter]::ToUInt32($bytes, $at + 16), [BitConverter]::ToUInt32($bytes, $at + 20)
+        for ($it = 0; $it -lt $size; $it += 4) { '{0:x8}' -f [BitConverter]::ToUInt32($bytes, $start + $it) }
+        return
+    }
+    throw "$Object has no .text."
+}
+
+# The encoder has to give the same words as clang's assembler.
+function Test-Instructions {
+    $program = Build-Test 'instructions' 'windows/encoder',"${codegen}/quick/ir:flat_ir",'compiler/backend/object'
+    $said = @(& $program 2>"$root/instructions.err")
+    if ($LASTEXITCODE -ne 0) { throw "instructions returned ${LASTEXITCODE}: $([IO.File]::ReadAllText("$root/instructions.err"))" }
+    $pairs = foreach ($line in $said) {
+        $words, $texts = $line -split ' \| ', 2
+        $words, $texts = @(-split $words), @($texts -split '; ')
+        if ($words.Count -ne $texts.Count) { throw "$line has $($words.Count) words." }
+        for ($at = 0; $at -lt $words.Count; $at++) { [pscustomobject]@{ Word=$words[$at]; Text=$texts[$at] } }
+    }
+    [IO.File]::WriteAllLines("$root/instructions.s", @($pairs.Text))
+    clang -c --target=aarch64-pc-windows-msvc '-march=armv8.1-a' "$root/instructions.s" -o "$root/instructions.obj"
+    if ($LASTEXITCODE -ne 0) { throw 'clang refused the text.' }
+    $wanted = @(Read-Text "$root/instructions.obj")
+    if ($wanted.Count -ne $pairs.Count) { throw "clang made $($wanted.Count) words from $($pairs.Count) lines." }
+    $wrong = @(for ($at = 0; $at -lt $wanted.Count; $at++) {
+        if ($wanted[$at] -cne $pairs[$at].Word) { "$($pairs[$at].Text): $($pairs[$at].Word), but clang says $($wanted[$at])" }
+    })
+    if ($wrong) { throw "$($wrong.Count) instructions differ:`n$($wrong | Select-Object -First 20 | Join-String -Separator "`n")" }
+    "$($pairs.Count) instructions agree with clang"
+}
+
+$all = [ordered]@{ instructions = { Test-Instructions } }
+if (!$Only) { $Only = @($all.Keys) }
+[void][IO.Directory]::CreateDirectory($root)
+$failed = 0
+foreach ($name in $Only) {
+    if (!$all.Contains($name)) { throw "No test $name." }
+    try { Write-Host "${name}: $(& $all[$name])" } catch { $failed++; Write-Host "$name FAILED: $_" }
+}
+if ($failed) { throw "$failed back end tests failed." }
+Write-Host 'Back end tests passed.'

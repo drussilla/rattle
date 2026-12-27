@@ -1,0 +1,231 @@
+//! Encodes ARM64 instructions. Jumps are left out until the end, when each gets its shortest form.
+
+pub mod control;
+mod finish;
+pub mod floats;
+pub mod memory;
+mod outline;
+mod routes;
+pub mod vectors;
+pub mod words;
+
+use crate::table::Table;
+use flat_ir::*;
+use limits::MAX_OFFSET;
+use object::{Code, Field, Symbol};
+
+// Conditions, as the processor numbers them. The opposite of each differs in the lowest bit.
+pub const EQ: u8 = 0;
+pub const NE: u8 = 1;
+/// Above or the same, without signs.
+pub const HS: u8 = 2;
+pub const LO: u8 = 3;
+/// After an overflow, or a comparison with a NaN.
+pub const VS: u8 = 6;
+pub const VC: u8 = 7;
+pub const HI: u8 = 8;
+pub const LS: u8 = 9;
+pub const GE: u8 = 10;
+pub const LT: u8 = 11;
+pub const GT: u8 = 12;
+pub const LE: u8 = 13;
+
+/// Not the processor's: that the jump's register is zero.
+const IS_ZERO: u8 = 14;
+pub const ALWAYS: u8 = 16;
+/// The same in a table, where each jump has four bytes.
+pub const ENTRY: u8 = 17;
+
+/// It reads as zero where an instruction can't name `sp`.
+pub const ZERO: u8 = 31;
+
+/// A place in the code: so many bytes, and so many jumps.
+#[derive(Clone, Copy)]
+struct Point {
+    bytes: usize,
+    jumps: u32,
+}
+
+const UNUSED: Point = Point { bytes: NONE as usize, jumps: 0 };
+
+#[derive(Clone, Copy)]
+struct Jump {
+    bytes: usize,
+    label: Label,
+    condition: u8,
+    /// The size of the jumps before it.
+    before: u32,
+}
+
+/// A relocation, before the jumps have their sizes.
+#[derive(Clone, Copy)]
+struct Reference {
+    start: Point,
+    field: Field,
+    target: Symbol,
+}
+
+#[derive(Drop)]
+pub struct Encoder {
+    bytes: Vec<u8>,
+    jumps: Table<Jump>,
+    /// The register that each of them tests, plus 32 if it is all of it.
+    tested: Table<u8>,
+    labels: Table<Point>,
+    references: Table<Reference>,
+    /// The code with its jumps.
+    whole: Vec<u8>,
+    routes: routes::Routes,
+    /// The jumps that end code that is seldom run.
+    rare: Table<u32>,
+    outline: outline::Outline,
+}
+
+impl Encoder {
+    pub fn new() -> Encoder {
+        Encoder {
+            bytes: Vec::new(),
+            jumps: Table::new(),
+            tested: Table::new(),
+            labels: Table::new(),
+            references: Table::new(),
+            whole: Vec::new(),
+            routes: routes::Routes::new(),
+            rare: Table::new(),
+            outline: outline::Outline::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.jumps.clear();
+        self.tested.clear();
+        self.references.clear();
+        self.labels.clear();
+        self.rare.clear();
+    }
+
+    #[inline(always)]
+    fn word(&mut self, word: u32) {
+        push_word(&mut self.bytes, word);
+    }
+
+    /// An instruction whose three registers are where most have them.
+    #[inline(always)]
+    fn three(&mut self, code: u32, to: u8, left: u8, right: u8) {
+        self.word(code | reg(right) << 16 | reg(left) << 5 | reg(to));
+    }
+
+    #[inline(always)]
+    fn two(&mut self, code: u32, to: u8, from: u8) {
+        self.word(code | reg(from) << 5 | reg(to));
+    }
+
+    #[inline(always)]
+    fn here(&self) -> Point {
+        Point { bytes: self.bytes.len(), jumps: self.jumps.len() }
+    }
+
+    /// The symbol's address goes into what comes next.
+    #[inline(always)]
+    fn refer(&mut self, field: Field, target: Symbol) {
+        let start = self.here();
+        self.references.push(Reference { start, field, target });
+    }
+
+    #[inline(always)]
+    pub fn jump(&mut self, condition: u8, label: Label) {
+        self.jump_on(condition, 0, label);
+    }
+
+    /// If all of the register is zero, or if it isn't. That is its low four bytes if the width isn't 8.
+    #[inline(always)]
+    pub fn jump_if_zero(&mut self, is_zero: bool, width: u8, register: u8, label: Label) {
+        let condition = if is_zero { IS_ZERO } else { IS_ZERO + 1 };
+        self.jump_on(condition, register % 32 + width / 8 * 32, label);
+    }
+
+    fn jump_on(&mut self, condition: u8, tested: u8, label: Label) {
+        let is_used = self.is_used(label);
+        self.jumps.push(Jump { bytes: self.bytes.len(), label, condition, before: 0 });
+        self.tested.push(tested);
+        if !is_used {
+            aim(&mut self.labels, label, Point { bytes: 0, jumps: 0 });
+        }
+    }
+
+    /// The same as a jump, at the end of code that is seldom run.
+    pub fn jump_from_rare(&mut self, label: Label) {
+        self.rare.push(self.jumps.len());
+        self.jump(ALWAYS, label);
+    }
+
+    #[inline(always)]
+    pub fn is_used(&self, label: Label) -> bool {
+        label < self.labels.len() && self.labels.item(label).bytes != UNUSED.bytes
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        let here = self.here();
+        aim(&mut self.labels, label, here);
+    }
+
+    /// `None` is for code that is too large. It uses up the jumps and references.
+    pub fn finish(&mut self) -> Option<Code> {
+        let count = self.jumps.len();
+        let most = self.bytes.len() + finish::LONGEST as usize * count as usize;
+        if most > MAX_OFFSET as usize || most >= finish::REACH {
+            return None;
+        }
+        self.outline.lay(&self.bytes, &self.jumps, &self.labels, &self.references, &self.rare);
+        let laid = &self.outline;
+        self.routes.find(&laid.jumps, &laid.targets, laid.bytes.len());
+        finish::size_jumps(&mut self.routes.jumps, &self.routes.targets, count);
+        // A jump's label is its number before the outline moved it.
+        let tested = |index: u32| self.tested.item(laid.jumps.item(index).label);
+        finish::weave(&mut self.whole, &laid.bytes, &self.routes.jumps, &self.routes.targets, count, tested);
+        let relocations = finish::relocations(&laid.references, &self.routes.jumps);
+        self.jumps.clear();
+        self.tested.clear();
+        self.labels.clear();
+        self.references.clear();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.whole);
+        Some(Code::new(bytes, relocations))
+    }
+}
+
+/// The table grows to hold the label.
+#[inline(always)]
+fn aim(labels: &mut Table<Point>, label: Label, point: Point) {
+    if label < labels.len() {
+        labels.put(label, point);
+    } else {
+        labels.grow(label, UNUSED);
+        labels.push(point);
+    }
+}
+
+/// Words are numbered from 0 and floats from `XMM0`, and an instruction knows which it has.
+#[inline(always)]
+fn reg(register: u8) -> u32 {
+    (register % 32) as u32
+}
+
+/// The bit that makes an instruction use whole registers.
+#[inline(always)]
+fn wide(width: u8) -> u32 {
+    if width == 8 { 1 << 31 } else { 0 }
+}
+
+#[inline(always)]
+fn push_word(out: &mut Vec<u8>, word: u32) {
+    out.push(byte(word));
+    out.push(byte(word >> 8));
+    out.push(byte(word >> 16));
+    out.push(byte(word >> 24));
+}

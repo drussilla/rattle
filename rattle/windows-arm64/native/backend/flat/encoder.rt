@@ -1,0 +1,6 @@
+//! Just the encoder, for its test.
+
+#![targets("x86_64-linux")]
+
+pub mod encode;
+mod table;
