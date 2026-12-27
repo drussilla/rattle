@@ -1,0 +1,73 @@
+//! Tests of a value against keys that count up, as one jump into a table of jumps.
+
+use crate::builder::Builder;
+use crate::emit::places::{life, place};
+use crate::emit::words::low_part;
+use crate::emit::{Emitter, FIRST, Place, SECOND, is_silent};
+use crate::encode::{ENTRY, Encoder, LO, control, words};
+use flat_ir::*;
+
+/// The tests, and the jump or the label that follows them.
+#[derive(Clone, Copy)]
+pub struct Run {
+    key: u64,
+    count: u32,
+    last: u32,
+}
+
+pub fn run_from(e: &Emitter<'_>, first: Op, start: u32) -> Option<Run> {
+    let key = key_of(e.b, first, first)?;
+    let mut count = 0;
+    for position in start..e.count {
+        let op = e.b.op(position);
+        if matches!(op.kind, Kind::Frame | Kind::Set) {
+            return None;
+        } else if is_silent(op, life(e, position).end) {
+            continue;
+        } else if matches!(op.kind, Kind::Jump | Kind::Label) {
+            return Some(Run { key, count, last: position });
+        } else if key_of(e.b, first, op) != Some(key + count as u64) {
+            return None;
+        }
+        count += 1;
+    }
+    None
+}
+
+/// The small constant that this tests the first test's value against.
+fn key_of(b: &Builder, first: Op, op: Op) -> Option<u64> {
+    if op.kind != Kind::Branch || op.x != EQUAL || op.a != first.a || op.width != first.width {
+        return None;
+    }
+    let (value, key) = (b.op(op.a), b.op(op.b));
+    if op.b == ANY || key.kind != Kind::Constant || key.class > 8 || value.class > 8 {
+        return None;
+    }
+    let bits = (key.c as u64 + 0x1_0000_0000 * key.d as u64) & mask(op.width);
+    if bits < 1 << 31 { Some(bits) } else { None }
+}
+
+pub fn write(e: &mut Emitter<'_>, first: Op, start: u32, run: Run) {
+    let value = place(e, first.a);
+    pick(e.out, value, first.width, run.key, run.count);
+    control::enter_table(e.out, FIRST, SECOND);
+    for position in start..run.last + 1 {
+        let op = e.b.op(position);
+        let has_entry = matches!(op.kind, Kind::Branch | Kind::Jump | Kind::Label);
+        if has_entry & !is_silent(op, life(e, position).end) {
+            e.out.jump(ENTRY, op.c);
+        }
+    }
+}
+
+/// Leaves the number of the value's entry in the first scratch register. The last is for all others.
+fn pick(out: &mut Encoder, value: Place, width: u8, key: u64, count: u32) {
+    low_part(out, FIRST, value, width);
+    if !words::immediate(out, SUB, 8, FIRST, FIRST, key) {
+        words::constant(out, SECOND, key);
+        words::alu(out, SUB, 8, FIRST, FIRST, SECOND);
+    }
+    words::constant(out, SECOND, count as u64);
+    words::alu(out, CMP, 8, FIRST, FIRST, SECOND);
+    words::select(out, LO, FIRST, FIRST, SECOND);
+}

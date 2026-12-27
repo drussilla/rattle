@@ -1,0 +1,17 @@
+//! The operations on floats. Each gives whether it has code.
+
+use crate::emit::Place;
+use crate::encode::Encoder;
+use flat_ir::*;
+
+pub fn from_comparison(_out: &mut Encoder, _op: Op, _left: Place, _right: Place, _to: u8) -> bool {
+    false
+}
+
+pub fn branch(_out: &mut Encoder, _op: Op, _condition: u8, _left: Place, _right: Place, _label: Label) -> bool {
+    false
+}
+
+pub fn calculate(_out: &mut Encoder, _op: Op, _first: Place, _second: Place, _third: Place, _to: u8) -> bool {
+    false
+}

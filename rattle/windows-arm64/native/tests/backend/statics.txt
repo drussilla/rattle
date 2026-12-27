@@ -1,0 +1,10 @@
+zeroth 40
+first 3
+middle 200
+last 1000
+sum 1243, inner 11, prime 13
+drie zwei 49
+zero 0
+count 22
+own 50013
+other 4505013, own 95023

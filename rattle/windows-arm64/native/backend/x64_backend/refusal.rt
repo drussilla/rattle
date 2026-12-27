@@ -1,0 +1,16 @@
+//! Why there is no code or data.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    IllTyped,
+    LargeType,
+    LargeStatic,
+    /// It needs a table that isn't known before the program runs.
+    Unsupported,
+}
+
+impl From<tables::Error> for Refusal {
+    fn from(_error: tables::Error) -> Refusal {
+        Refusal::Unsupported
+    }
+}

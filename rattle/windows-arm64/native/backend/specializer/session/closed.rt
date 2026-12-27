@@ -1,0 +1,151 @@
+//! What tables and pointers to functions hold, for a back end that puts them in the file. Upstream makes them
+//! while the program runs.
+//!
+//! All terms here are closed. `NONE` is one that has no value.
+
+use crate::graph;
+use crate::session::Session;
+use crate::table::NONE;
+use crate::terms::members::{applied, counts};
+use crate::terms::{CLOSED, Kind, TermId, Terms, evaluate, fields, own};
+use base::ItemId;
+use layout::{Layouts, ShapeId};
+use mir::Generics;
+
+/// Each has a place for every one that the impl declares.
+#[derive(Drop)]
+pub struct Members {
+    /// Types with a layout and witnesses, or `None`.
+    pub parts: Vec<Option<TermId>>,
+    /// Instances, or `None` for a method with generic arguments of its own.
+    pub methods: Vec<Option<TermId>>,
+}
+
+impl<'a> Session<'a> {
+    /// The values of the terms of an item without parameters.
+    pub fn close(&mut self, generics: &Generics<'_>) -> Vec<TermId> {
+        self.read_terms(generics);
+        let terms = &mut self.parts.specializer.b.terms;
+        let mut values = Vec::new();
+        for index in 0..own::own_count(terms) {
+            let value = evaluate::value(terms, own::own_term(terms, index), CLOSED);
+            values.push(if fields::is_usable(terms, value) { value } else { NONE });
+        }
+        values
+    }
+
+    fn read_terms(&mut self, generics: &Generics<'_>) {
+        let terms = &mut self.parts.specializer.b.terms;
+        let first = terms.items.len();
+        own::read(terms, generics);
+        self.parts.lender.lend_items(terms, first);
+    }
+
+    pub fn callee(&mut self, id: ItemId, arguments: &[TermId]) -> Option<TermId> {
+        let terms = &mut self.parts.specializer.b.terms;
+        let item = terms.item(id);
+        let callee = applied(terms, Kind::Function, item, arguments)?;
+        as_instance(terms, callee)
+    }
+
+    pub fn method(&mut self, witness: TermId, index: u32, arguments: &[TermId]) -> Option<TermId> {
+        let mut all = Vec::with_capacity(arguments.len() + 1);
+        all.push(witness);
+        all.extend_from_slice(arguments);
+        let terms = &mut self.parts.specializer.b.terms;
+        let found = applied(terms, Kind::Method, index, &all)?;
+        let value = evaluate::value(terms, found, CLOSED);
+        as_instance(terms, value)
+    }
+
+    /// `None` for anything but a witness that has all its arguments.
+    pub fn members(&mut self, witness: TermId) -> Option<Members> {
+        let (part_count, method_count) = counts(&mut self.parts.specializer.b.terms, witness)?;
+        let mut members = Members { parts: Vec::new(), methods: Vec::new() };
+        for index in 0..part_count {
+            members.parts.push(self.part(witness, index));
+        }
+        for index in 0..method_count {
+            let method = self.method(witness, index, &[]);
+            members.methods.push(method.filter(|it| self.has_all_arguments(*it)));
+        }
+        Some(members)
+    }
+
+    fn part(&mut self, witness: TermId, index: u32) -> Option<TermId> {
+        let terms = &mut self.parts.specializer.b.terms;
+        let found = applied(terms, Kind::Part, index, &[witness])?;
+        let value = evaluate::value(terms, found, CLOSED);
+        if !fields::is_usable(terms, value) {
+            return None;
+        }
+        let has_table = match terms.known(value).kind {
+            Kind::Const => false,
+            Kind::Impl => counts(terms, value).is_some(),
+            _ => true,
+        };
+        has_table.then_some(value)
+    }
+
+    fn has_all_arguments(&self, callee: TermId) -> bool {
+        let terms = &self.parts.specializer.b.terms;
+        let node = terms.known(callee);
+        let function = self.parts.lender.function(terms.items.item(node.payload)).and_then(|it| it.body);
+        function.is_some_and(|it| it.get().generics.parameter_count == node.arguments.len)
+    }
+
+    /// The size and alignment of a type. A witness has none.
+    pub fn layout(&mut self, term: TermId) -> Option<(u64, u64)> {
+        let terms = &mut self.parts.specializer.b.terms;
+        if !fields::is_type(terms, term) {
+            return None;
+        }
+        fields::layout(terms, term)
+    }
+
+    /// The function with the code for this one, which the next instances have unless it is plain.
+    pub fn request(&mut self, callee: TermId) -> Option<ItemId> {
+        let s = &mut self.parts.specializer;
+        let record = graph::record_of(s, &mut self.parts.lender, callee);
+        graph::explore(s, &mut self.parts.lender, record);
+        let (id, arguments) = s.name_callee(callee);
+        (arguments.len == 0).then_some(id)
+    }
+
+    /// The shapes of a callee's parameters, and of its result.
+    pub fn signature(&mut self, callee: TermId) -> Option<(Vec<ShapeId>, ShapeId)> {
+        let item = {
+            let terms = &self.parts.specializer.b.terms;
+            terms.items.item(terms.known(callee).payload)
+        };
+        let body = self.parts.lender.function(item)?.body?;
+        let function = body.get();
+        self.read_terms(&function.generics);
+        let terms = &mut self.parts.specializer.b.terms;
+        let environment = evaluate::environment(callee);
+        let mut shapes = Vec::new();
+        for ty in function.parameters.clone() {
+            let ty = evaluate::value(terms, own::own_type(terms, ty), environment);
+            shapes.push(shape(terms, ty)?);
+        }
+        let result = evaluate::value(terms, own::own_type(terms, function.result), environment);
+        let result = shape(terms, result)?;
+        Some((shapes, result))
+    }
+
+    /// Only for the shapes of `signature`.
+    pub fn layouts(&self) -> &Layouts<'a> {
+        self.parts.specializer.layouts()
+    }
+}
+
+fn shape(terms: &mut Terms<'_>, ty: TermId) -> Option<ShapeId> {
+    if ty == NONE || !fields::is_type(terms, ty) {
+        return None;
+    }
+    fields::laid_out(terms, ty)
+}
+
+fn as_instance(terms: &Terms<'_>, term: TermId) -> Option<TermId> {
+    (term != NONE && terms.known(term).kind == Kind::Function).then_some(term)
+}

@@ -1,0 +1,70 @@
+//! What the code knows about a type, as upstream's one-pass back end sees it.
+
+use layout::{Kind, Layouts, ShapeId};
+use mir::{Format, IntTy, TermIndex, Ty};
+
+/// A value that fits in a register.
+#[derive(Clone, Copy)]
+pub enum Scalar {
+    Bool,
+    /// It has at most 64 bits. A pointer is a `u64`.
+    Int(IntTy),
+    Float(Format),
+}
+
+#[derive(Clone, Copy)]
+pub enum Repr {
+    Unit,
+    Scalar(Scalar),
+    /// This many bytes, with this shape.
+    Fixed(u32, ShapeId),
+    /// It has no layout, or is large.
+    Open(TermIndex),
+}
+
+impl Repr {
+    pub fn of(ty: Ty, layouts: &Layouts<'_>) -> Repr {
+        match ty {
+            Ty::Term(term) => Repr::of_term(term, layouts),
+            _ => Repr::of_scalar(ty, layouts),
+        }
+    }
+
+    fn of_term(term: TermIndex, layouts: &Layouts<'_>) -> Repr {
+        let Some(shape) = layouts.shape(Ty::Term(term)) else {
+            return Repr::Open(term);
+        };
+        let size = layouts.layout(shape).size();
+        match layouts.kind(shape) {
+            Kind::Scalar(scalar) => Repr::of_scalar(scalar, layouts),
+            _ if size <= limits::MAX_FIXED_VALUE_BYTES => Repr::Fixed(size as u32, shape),
+            _ => Repr::Open(term),
+        }
+    }
+
+    fn of_scalar(ty: Ty, layouts: &Layouts<'_>) -> Repr {
+        match ty {
+            Ty::Unit => Repr::Unit,
+            Ty::Bool => Repr::Scalar(Scalar::Bool),
+            Ty::Usize | Ty::RawPointer | Ty::NonNull => Repr::Scalar(Scalar::Int(IntTy::U64)),
+            Ty::Isize => Repr::Scalar(Scalar::Int(IntTy::I64)),
+            Ty::Int(IntTy::U128 | IntTy::I128) => Repr::Fixed(16, scalar_shape(ty, layouts)),
+            Ty::Int(ty) => Repr::Scalar(Scalar::Int(ty)),
+            Ty::Float(format) | Ty::MaybeNan(format) => Repr::Scalar(Scalar::Float(format)),
+            Ty::Term(_) => unreachable!(),
+        }
+    }
+}
+
+/// Each scalar has a shape.
+fn scalar_shape(ty: Ty, layouts: &Layouts<'_>) -> ShapeId {
+    layouts.shape(ty).unwrap()
+}
+
+/// A type's shape, or else its term.
+pub fn shape_or_term(ty: Ty, layouts: &Layouts<'_>) -> Result<ShapeId, TermIndex> {
+    let Ty::Term(term) = ty else {
+        return Ok(scalar_shape(ty, layouts));
+    };
+    layouts.shape(ty).ok_or(term)
+}

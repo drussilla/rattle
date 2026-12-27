@@ -1,6 +1,6 @@
 //! Instructions on the stack, and those that name a symbol or leave.
 
-use super::{EQ, Encoder, GE, GT, HI, HS, LE, LO, LS, LT, NE, VC, VS, words};
+use super::{EQ, Encoder, GE, GT, HI, HS, LE, LO, LS, LT, NE, VC, VS, ZERO, memory, words};
 use flat_ir::*;
 use object::{Field, Symbol};
 
@@ -92,4 +92,44 @@ pub fn local_address_of(out: &mut Encoder, to: u8, symbol: Symbol) {
     out.word(0xF871_7A10);
     out.two(0x9140_0000, to, 16);
     out.two(0x9100_0000, to, to);
+}
+
+/// Windows gives a thread more of its stack a page at a time, when something touches the next one.
+const PAGE: u32 = 4096;
+/// A frame this large can go untouched, since what comes after it is touched soon.
+const SMALL: u32 = 1024;
+const MOST_STEPS: u32 = 3;
+
+/// Takes so many bytes of the stack. The registers that were saved are touched already.
+pub fn make_room(out: &mut Encoder, size: u32) {
+    let pages = size / PAGE;
+    if pages > MOST_STEPS {
+        words::constant(out, 16, pages as u64);
+        next_page(out);
+        words::immediate(out, SUB, 8, 16, 16, 1);
+        // Back to the page's first instruction, unless that was the last page.
+        out.word(0xB500_0000 | 0x7_FFFD << 5 | 16);
+    } else {
+        for _ in 0..pages {
+            next_page(out);
+        }
+    }
+    let rest = size % PAGE;
+    if rest > 0 {
+        words::immediate(out, SUB, 8, RSP, RSP, rest as u64);
+    }
+    if rest > SMALL {
+        touch(out);
+    }
+}
+
+#[inline(always)]
+fn next_page(out: &mut Encoder) {
+    words::immediate(out, SUB, 8, RSP, RSP, PAGE as u64);
+    touch(out);
+}
+
+#[inline(always)]
+fn touch(out: &mut Encoder) {
+    memory::store(out, 8, ZERO, memory::at(RSP, 0));
 }

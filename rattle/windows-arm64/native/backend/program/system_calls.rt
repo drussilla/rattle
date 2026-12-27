@@ -1,0 +1,31 @@
+//! The names of system calls. Code only has the ids that come from them.
+
+use base::ItemId;
+use mir::{AllStatements, Body, Intrinsic, Rvalue, Statement};
+use std::collections::HashMap;
+
+#[derive(Drop)]
+pub struct SystemCalls {
+    names: HashMap<ItemId, String>,
+}
+
+impl SystemCalls {
+    pub fn new() -> SystemCalls {
+        SystemCalls { names: HashMap::new() }
+    }
+
+    /// Adds those that this code makes.
+    pub fn note(&mut self, body: Body<'_>) {
+        for statement in AllStatements::new(body) {
+            if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(call), ..)) = statement
+                && let Ok(name) = std::str::from_utf8(call.name())
+            {
+                self.names.insert(ItemId::root(name), String::from(name));
+            }
+        }
+    }
+
+    pub fn name(&self, id: ItemId) -> Option<&str> {
+        self.names.get(&id).map(|it| it.as_str())
+    }
+}

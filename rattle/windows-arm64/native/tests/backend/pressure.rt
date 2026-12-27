@@ -1,0 +1,81 @@
+//! More values than registers, alive across calls.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+#[inline(never)]
+fn step(a: u64, b: u64, c: u64) -> u64 {
+    black_box(a).wrapping_mul(b | 1) ^ black_box(c)
+}
+
+macro_rules! many {
+    ($name:ident, $T:ident, $($it:ident $start:literal),+) => {
+        #[inline(never)]
+        fn $name(turns: u64) -> u64 {
+            $(let mut $it: $T = black_box($start) as $T;)+
+            let mut last = 0u64;
+            for turn in 0..turns {
+                $(
+                    $it = $it.wrapping_add(last as $T).rotate_left(3) ^ $start as $T;
+                    if turn % 3 == 0 { last = step(last, $it as u64, turn); }
+                    last ^= $it as u64;
+                )+
+            }
+            let mut sum = last;
+            $(sum = sum.wrapping_mul(31).wrapping_add($it as u64);)+
+            sum
+        }
+    };
+}
+
+many!(words, u64, a1 11, a2 12, a3 13, a4 14, a5 15, a6 16, a7 17, a8 18, a9 19, a10 20, b1 21, b2 22, b3 23, b4 24, b5 25, b6 26,
+    b7 27, b8 28, b9 29, b10 30, c1 31, c2 32, c3 33, c4 34, c5 35, c6 36, c7 37, c8 38, c9 39, c10 40, d1 41, d2 42, d3 43, d4 44,
+    d5 45, d6 46, d7 47, d8 48, d9 49, d10 50);
+many!(halves, u32, a1 11, a2 12, a3 13, a4 14, a5 15, a6 16, a7 17, a8 18, a9 19, a10 20, b1 21, b2 22, b3 23, b4 24, b5 25, b6 26,
+    b7 27, b8 28, b9 29, b10 30, c1 31, c2 32, c3 33, c4 34, c5 35, c6 36, c7 37, c8 38, c9 39, c10 40);
+many!(few, u16, a1 11, a2 12, a3 13, a4 14, a5 15);
+
+/// Everything is used at once, without a call in between.
+#[inline(never)]
+fn at_once(list: &[u64; 40]) -> u64 {
+    macro_rules! read { ($($it:ident $at:literal),+) => {{
+        $(let $it = list[$at].wrapping_mul($at + 3);)+
+        let mut sum = 0u64;
+        $(sum = sum.rotate_left(7) ^ $it;)+
+        $(sum = sum.wrapping_add($it / (sum | 1)).wrapping_sub($it % (sum >> 32 | 1));)+
+        sum
+    }}; }
+    read!(a1 1, a2 2, a3 3, a4 4, a5 5, a6 6, a7 7, a8 8, a9 9, a10 10, b1 11, b2 12, b3 13, b4 14, b5 15, b6 16, b7 17, b8 18,
+        b9 19, b10 20, c1 21, c2 22, c3 23, c4 24, c5 25, c6 26, c7 27, c8 28, c9 29, c10 30, d1 31, d2 32, d3 33, d4 34, d5 35,
+        d6 36, d7 37, d8 38, d9 39)
+}
+
+/// Registers that change places from turn to turn.
+#[inline(never)]
+fn turns(count: u32) -> u64 {
+    let (mut a, mut b, mut c, mut d, mut e) = (1u64, 2u64, 3u64, 4u64, 5u64);
+    for i in 0..count {
+        (a, b, c) = (b, c, a);
+        (d, e) = (e, d);
+        if i % 7 == 3 { (a, d) = (d, a ^ i as u64); }
+        if i % 5 == 1 { b = step(a, c, e); }
+    }
+    a ^ b.rotate_left(9) ^ c.rotate_left(18) ^ d.rotate_left(27) ^ e.rotate_left(36)
+}
+
+fn depth(of: u64, a: u64, b: u64) -> u64 {
+    if of == 0 { return a ^ b; }
+    let below = depth(of - 1, b, a.wrapping_add(of));
+    below.wrapping_mul(a | 1).wrapping_add(b).wrapping_add(of)
+}
+
+fn main() {
+    println!("words {:016x}", words(black_box(100)));
+    println!("halves {:016x}", halves(black_box(100)));
+    println!("few {:016x}", few(black_box(100)));
+    let mut list = [0u64; 40];
+    for i in 0..40usize { list[i] = black_box((i as u64).wrapping_mul(0x1234_5678_9abc_def1)); }
+    println!("at_once {:016x}", at_once(&list));
+    println!("turns {:016x}", turns(black_box(1000)));
+    println!("depth {:016x}", depth(black_box(1000), 3, 5));
+}

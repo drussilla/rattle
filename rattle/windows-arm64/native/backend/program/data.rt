@@ -1,0 +1,127 @@
+//! Statics, thread locals and descriptors.
+
+use crate::Program;
+use base::ItemId;
+use image::{CONSTANTS, DATA, LOCALS, Place, ZEROS};
+use layout::Layouts;
+use mir::{Declaration, Generics, List, Term, Ty};
+use object::{Contents, Data, Symbol};
+use specializer::Session;
+use x64_backend::{compile_static, descriptor};
+
+/// The runtime fills in where the arguments and the environment are.
+const INPUT_BYTES: u32 = 48;
+
+/// The terms of an item without parameters.
+fn closed<'t>(terms: List<'t, Term<'t>>) -> Generics<'t> {
+    Generics { parameter_count: 0, terms }
+}
+
+impl<'a> Program<'a> {
+    pub fn define_static(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
+        if id == ItemId::input_bounds() {
+            let place = self.image.reserve(ZEROS, INPUT_BYTES, 8);
+            return self.set_place(Symbol::Static(id), place);
+        }
+        let Some(found) = self.library.declaration(id) else {
+            return self.refuse(by, "it uses a static that isn't there");
+        };
+        let name = found.name.as_str();
+        let Declaration::Static(item) = found.declaration.get() else {
+            return self.refuse(by, &format!("{} is not a static", name));
+        };
+        let (generics, mut from) = (closed(item.terms.clone()), self.items);
+        let Ok(layouts) = Layouts::new(&generics, &mut from) else {
+            return self.refuse(name, "its type isn't there");
+        };
+        match compile_static(&item, &layouts) {
+            Ok((contents, slots)) => {
+                let found = self.resolve(session, &generics, &slots, name);
+                self.add_contents(Symbol::Static(id), &contents, &found, name);
+            }
+            Err(refusal) => self.refuse(name, &format!("no code for this static: {:?}", refusal)),
+        }
+    }
+
+    pub fn define_thread_local(&mut self, id: ItemId, by: &str) {
+        let Some(found) = self.library.declaration(id) else {
+            return self.refuse(by, "it uses a thread local that isn't there");
+        };
+        let name = found.name.as_str();
+        let Declaration::ThreadLocal(item) = found.declaration.get() else {
+            return self.refuse(by, &format!("{} is not a thread local", name));
+        };
+        let mut from = self.items;
+        let layout = match Layouts::new(&closed(item.terms.clone()), &mut from) {
+            Ok(layouts) => layouts.shape(item.ty).map(|it| layouts.layout(it)),
+            Err(_) => None,
+        };
+        match layout {
+            Some(it) if it.size() < LARGEST_LOCAL => {
+                let place = self.image.reserve(LOCALS, it.size() as u32, it.align() as u32);
+                self.set_place(Symbol::ThreadLocal(id), place);
+            }
+            _ => self.refuse(name, "its type is too large"),
+        }
+    }
+
+    pub fn define_descriptor(&mut self, id: ItemId, by: &str) {
+        self.add_contents(Symbol::Descriptors(id), &descriptor(id), &[], by);
+    }
+
+    pub fn define_thunk(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
+        if let Some(callee) = self.callees.get(&id).copied() {
+            let Some((parameters, result)) = session.signature(callee) else {
+                return self.refuse(by, "it points to a function with a type that has no layout");
+            };
+            let shapes: Vec<_> = parameters.iter().map(|it| Some(*it)).collect();
+            return match self.backend.thunk(session.layouts(), &shapes, Some(result), id) {
+                Some(code) => self.add_code(Symbol::Thunk(id), &code, by),
+                None => self.refuse(by, "it points to a function whose types are too large to pass"),
+            };
+        }
+        let Some(found) = self.library.function(id) else {
+            return self.refuse(by, "it points to a function that isn't there");
+        };
+        let name = found.name.as_str();
+        let Some(body) = found.body else {
+            return self.refuse(by, &format!("it points to {}, which has no code", name));
+        };
+        let function = body.get();
+        let mut from = self.items;
+        let Ok(layouts) = Layouts::new(&function.generics, &mut from) else {
+            return self.refuse(name, "one of its types isn't there");
+        };
+        let shapes: Vec<_> = function.parameters.clone().map(|ty: Ty| layouts.shape(ty)).collect();
+        match self.backend.thunk(&layouts, &shapes, layouts.shape(function.result), id) {
+            Some(code) => self.add_code(Symbol::Thunk(id), &code, name),
+            None => self.refuse(name, "a pointer to it can't pass its types"),
+        }
+    }
+
+    fn add_contents(&mut self, symbol: Symbol, contents: &Contents, slots: &[(Symbol, u64)], name: &str) {
+        let place = match contents {
+            Contents::Constant(data) => self.add_data(CONSTANTS, data, slots, name),
+            Contents::Variable(data) => self.add_data(DATA, data, slots, name),
+            Contents::Zeroed(size, align) => self.image.reserve(ZEROS, *size as u32, *align as u32),
+            _ => return self.refuse(name, "it isn't data"),
+        };
+        self.set_place(symbol, place);
+    }
+
+    /// A pointer to a slot gets what that holds.
+    fn add_data(&mut self, section: u8, data: &Data, slots: &[(Symbol, u64)], name: &str) -> Place {
+        let place = self.image.add(section, &data.bytes().to_vec(), data.align() as u32);
+        for it in data.pointers() {
+            let at = Place { offset: place.offset + it.offset() as u32, ..place };
+            let target = match it.target() {
+                Symbol::Shortcut(_) => slots[it.addend() as usize / 8],
+                target => (target, it.addend()),
+            };
+            self.point(at, target, name);
+        }
+        place
+    }
+}
+
+const LARGEST_LOCAL: u64 = 1 << 24;

@@ -689,3 +689,27 @@ unsafe fn raw_wide_char_to_multi_byte(
 pub unsafe fn to_utf8(flags: u32, text: *const u16, size: u32, out: *mut u8, room: u32) -> u32 {
     unsafe { raw_wide_char_to_multi_byte(65001, flags, text, size, out, room, 0, 0) as u32 }
 }
+
+// ---- Runs of bytes
+
+#[system_call = "ntdll!memmove"]
+unsafe fn raw_memmove(to: *mut u8, from: *const u8, count: usize) -> isize;
+
+/// The two may overlap.
+pub unsafe fn move_memory(to: *mut u8, from: *const u8, count: usize) {
+    unsafe { raw_memmove(to, from, count) };
+}
+
+#[system_call = "ntdll!memset"]
+unsafe fn raw_memset(to: *mut u8, byte: u32, count: usize) -> isize;
+
+pub unsafe fn set_memory(to: *mut u8, byte: u8, count: usize) {
+    unsafe { raw_memset(to, byte as u32, count) };
+}
+
+#[system_call = "ntdll!memcmp"]
+unsafe fn raw_memcmp(left: *const u8, right: *const u8, count: usize) -> isize;
+
+pub unsafe fn compare_memory(left: *const u8, right: *const u8, count: usize) -> i32 {
+    unsafe { raw_memcmp(left, right, count) as i32 }
+}

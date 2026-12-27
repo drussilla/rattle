@@ -1,0 +1,55 @@
+//! The code behind a descriptor.
+//!
+//! A call through one doesn't know the callee's types, so it passes each argument in one word: a scalar's
+//! bits, or the address of anything else. The result comes back by its size.
+
+use crate::Backend;
+use crate::calls::{
+    Callee, as_one_word, call, passing, receive_parameters, result_room, return_value, returning,
+};
+use crate::data::doubles::NO_DOUBLES;
+use crate::data::{Form, Type};
+use crate::fold::bytes;
+use crate::reached::Reached;
+use base::ItemId;
+use flat_ir::*;
+use layout::{Layouts, ShapeId};
+use object::Code;
+
+impl Backend {
+    /// `None` if a type is too large or has no layout.
+    pub fn thunk(
+        &mut self,
+        layouts: &Layouts<'_>,
+        parameters: &[Option<ShapeId>],
+        result: Option<ShapeId>,
+        target: ItemId,
+    ) -> Option<Code> {
+        self.pad_all(false);
+        self.reached = Reached::Header;
+        let l = &mut self.reader.l;
+        l.clear();
+        l.has_lanes = false;
+        for shape in parameters {
+            let ty = l.shaped_type(layouts, *shape);
+            l.arguments.push((ty.at(NONE), as_one_word(ty)));
+        }
+        let returned = l.shaped_type(layouts, result);
+        let as_word = if returned.is_float() { Type { form: Form::Unsigned, ..returned } } else { returned };
+        receive_parameters(l, as_word, 0);
+        for index in 0..l.arguments.len() {
+            let value = l.arguments.item(index).0;
+            l.arguments.put(index, (value, passing(value.ty)));
+        }
+        let room = result_room(l);
+        let mut answer = call(l, Callee::Function(target, ANY), returned, returning(returned), room, NO_DOUBLES);
+        if returned.is_float() {
+            answer = as_word.at(bytes::to_word(&mut l.b, answer.at, returned.width()));
+        }
+        return_value(l, answer);
+        if !l.has_succeeded() || !self.promoter.run(&mut self.reader.l.b, 3, true) {
+            return None;
+        }
+        self.finish()
+    }
+}

@@ -1,0 +1,26 @@
+//! The operators by which `flat` picks code for a number of 128 bits. Upstream has them in a crate of its
+//! optimizing back end.
+
+#![targets("x86_64-linux")]
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    /// The upper half of the unsigned product.
+    MulHigh,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    /// The low bits of the left number go where the right one has a bit set.
+    Deposit,
+    /// The bits of the left number where the right one has a bit set go to the low end.
+    Extract,
+    /// The upper half of the signed product.
+    MulHighSigned,
+}

@@ -1,0 +1,26 @@
+//! What `flat` uses of upstream's one-pass back end: how calls pass values, and what statics hold.
+
+#![targets("x86_64-linux")]
+
+mod frame;
+mod place;
+mod refusal;
+mod signature;
+mod statement;
+mod statics;
+
+pub use place::run::Run;
+pub use refusal::Refusal;
+pub use signature::{Passing, Signature, Signatures, generic_callees};
+pub use statement::keys::rising;
+pub use statics::{compile_static, descriptor};
+
+use object::Code;
+use tables::Slots;
+
+#[derive(Drop)]
+pub struct Compiled {
+    pub code: Code,
+    /// What it reads from its `Symbol::Shortcut`.
+    pub slots: Slots,
+}

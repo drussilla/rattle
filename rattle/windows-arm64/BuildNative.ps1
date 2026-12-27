@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # Build one program, and every crate below it, from the sources in this repository.
 # rattle-build checks the crates and writes their MIR. mir-native turns the MIR
-# into LLVM IR, and clang makes the executable from that.
+# into LLVM IR, and clang makes the executable from that, or -BackEnd makes it alone.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory,Position=0)][string]$Source,
@@ -9,6 +9,8 @@ param(
     # Labels as in BUILD.bazel. library/std is always there.
     [string[]]$Crate = @(),
     [Parameter(Mandatory)][string]$Directory,
+    # rattle-arm64, which makes the executable without mir-native and clang.
+    [string]$BackEnd,
     [ValidateRange(0,3)][int]$Optimization = 1,
     [ValidateRange(1,64)][int]$Jobs = 6
 )
@@ -63,9 +65,9 @@ if ($Crate -match '^(compiler|windows)/') {
     $changed = New-WindowsCompiler "$win/build/native/compiler"
     foreach ($label in $changed.Keys) { $roots[$label] = Get-ShortPath $changed[$label] }
     if ($Crate -like 'windows/*') {
-        $backend = New-WindowsBackend "$win/build/native/backend"
-        foreach ($label in $backend.Roots.Keys) { $roots[$label] = Get-ShortPath $backend.Roots[$label] }
-        foreach ($label in $backend.Dependencies.Keys) { $replaced[$label] = $backend.Dependencies[$label] }
+        $copy = New-WindowsBackend "$win/build/native/backend"
+        foreach ($label in $copy.Roots.Keys) { $roots[$label] = Get-ShortPath $copy.Roots[$label] }
+        foreach ($label in $copy.Dependencies.Keys) { $replaced[$label] = $copy.Dependencies[$label] }
     }
 }
 $ordered = [ordered]@{}
@@ -98,6 +100,14 @@ Push-Location $rattle
 try { Invoke-Step 'Rattle' { & $Compiler (Get-ShortPath "$folder/manifest.txt") (Get-ShortPath "$folder/mir") 2>&1 } }
 finally { Pop-Location }
 
+$files = $names | ForEach-Object { "$folder/mir/$_.mir" }
+$executable = "$folder/$main.exe"
+if ($BackEnd) {
+    if (Test-Path $executable) { Remove-Item $executable }
+    Invoke-Step 'rattle-arm64' { & $BackEnd $main $executable @files 2>&1 }
+    return [pscustomobject]@{ Executable=$executable; Mir="$folder/mir"; Manifest="$folder/manifest.txt" }
+}
+
 $emitter = "$win/build/native/mir-native.exe"
 $newest = (Get-ChildItem "$win/native/*.rs" | Measure-Object LastWriteTimeUtc -Maximum).Maximum
 [void][IO.Directory]::CreateDirectory("$win/build/native")
@@ -106,7 +116,6 @@ Invoke-Alone $emitter {
         Invoke-Step 'rustc' { rustc --edition 2024 -O "$win/native/main.rs" -o $emitter }
     }
 }
-$files = $names | ForEach-Object { "$folder/mir/$_.mir" }
 Invoke-Step 'mir-native' { & $emitter $main "$folder/ir" ($Jobs * 4) @files 2>&1 }
 
 $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -117,7 +126,6 @@ $objects = Get-ChildItem "$folder/ir/*.ll" | Sort-Object Length -Descending |
         "$($_.FullName).o"
     }
 Write-Host ('clang took {0:n1} s' -f $clock.Elapsed.TotalSeconds)
-$executable = "$folder/$main.exe"
 # A response file keeps the command short.
 [IO.File]::WriteAllLines("$folder/ir/objects.txt", @($objects | Sort-Object | ForEach-Object { '"' + $_.Replace('\','/') + '"' }))
 Invoke-Step 'link' { clang "@$folder/ir/objects.txt" -o $executable -lsynchronization -lbcrypt '-Wl,--no-insert-timestamp' }

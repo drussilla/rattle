@@ -1,0 +1,52 @@
+//! `rattle-arm64 CRATE OUTPUT FILE..` makes a Windows executable for ARM64 from the MIR files of a crate and
+//! of all that it uses.
+
+#![targets("x86_64-linux")]
+
+use codegen::Unit;
+
+/// Each unit in a file comes after its size, in eight bytes.
+fn read_units(path: &str, units: &mut Vec<Unit>) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {}", path, error))?;
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let Some((size, after)) = rest.split_first_chunk::<8>() else {
+            return Err(format!("{} ends early", path));
+        };
+        let size = u64::from_le_bytes(*size);
+        if size > after.len() as u64 {
+            return Err(format!("{} ends early", path));
+        }
+        let (own, others) = after.split_at(size as usize);
+        match encoding::from_bytes::<Unit>(own) {
+            Ok(unit) => units.push(unit),
+            Err(_) => return Err(format!("{} is not MIR", path)),
+        }
+        rest = others;
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 3 {
+        return Err(String::from("usage: rattle-arm64 CRATE OUTPUT FILE.."));
+    }
+    let mut units = Vec::new();
+    for path in &args[2..] {
+        read_units(path.as_str(), &mut units)?;
+    }
+    let bytes = program::build(&units, args[0].as_str())?;
+    println!("{} bytes", bytes.len());
+    std::fs::write(args[1].as_str(), &bytes).map_err(|error| format!("{}: {}", args[1], error))
+}
+
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("error: {}", error);
+            1
+        }
+    }
+}

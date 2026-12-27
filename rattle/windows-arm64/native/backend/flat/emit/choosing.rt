@@ -1,0 +1,44 @@
+//! What follows from a comparison with no branch: the choice between two words, and a carry.
+
+use crate::emit::places::in_register;
+use crate::emit::words::weigh;
+use crate::emit::{FIRST, Place, SECOND};
+use crate::encode::{Encoder, NE, words};
+use crate::fold::widened;
+use flat_ir::*;
+
+pub fn select(out: &mut Encoder, op: Op, if_set: Place, otherwise: Place, test: Place, to: u8) {
+    let condition = decide(out, op, if_set, otherwise, test);
+    match (if_set, otherwise) {
+        (Place::Constant(1), Place::Constant(0)) => words::set(out, condition, to),
+        (Place::Constant(0), Place::Constant(1)) => words::set(out, condition ^ 1, to),
+        _ => {
+            let first = in_register(out, if_set, FIRST);
+            let second = in_register(out, otherwise, SECOND);
+            words::select(out, condition, to, first, second);
+        }
+    }
+}
+
+pub fn carry(out: &mut Encoder, word: Place, left: Place, right: Place, to: u8) {
+    weigh(out, BELOW, 8, left, right);
+    let from = in_register(out, word, FIRST);
+    words::add_borrow(out, to, from);
+}
+
+/// Gives the condition that the flags meet if the first operand is chosen.
+fn decide(out: &mut Encoder, op: Op, first: Place, second: Place, third: Place) -> u8 {
+    if op.x == 0 {
+        let own = in_register(out, third, FIRST);
+        words::test_byte(out, own);
+        return NE;
+    }
+    let (left, right) = match op.x / 16 {
+        C_WITH_D => (third, Place::Constant(widened(op.d))),
+        B_WITH_C => (second, third),
+        C_WITH_B => (third, second),
+        A_WITH_C => (first, third),
+        _ => (third, first),
+    };
+    weigh(out, op.x % 16, op.width, left, right)
+}

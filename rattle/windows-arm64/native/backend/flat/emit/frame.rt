@@ -1,0 +1,88 @@
+//! The frame, and the ways out of a function.
+//!
+//! From `sp` up it has the words for calls, the slots, the objects, and then the registers that it saves
+//! for its caller, of which `x30` is where to return to.
+
+use crate::allocate::KEPT_WORDS;
+use crate::emit::moves::{before_call, make_moves};
+use crate::emit::{Emitter, FIRST, symbol};
+use crate::encode::memory::{self, at};
+use crate::encode::{ZERO, control};
+use flat_ir::*;
+
+const LINK: u8 = 30;
+
+#[derive(Clone, Copy)]
+pub struct Frame {
+    /// Below the saved registers.
+    pub size: u32,
+    /// The bytes that those take.
+    pub saved: u32,
+}
+
+pub const NO_FRAME: Frame = Frame { size: 0, saved: 0 };
+
+/// The registers that the function saves, with `ZERO` after them. The result is how many bytes they take.
+fn saved(e: &Emitter<'_>) -> ([u8; 12], u32) {
+    let mut left = e.a.used & KEPT_WORDS;
+    if !e.a.calls.is_empty() {
+        left |= 1 << LINK;
+    }
+    let (mut all, mut count) = ([ZERO; 12], 0);
+    while left != 0 {
+        all[count as usize] = byte(left.trailing_zeros());
+        left &= left - 1;
+        count += 1;
+    }
+    (all, (count + 1) / 2 * 16)
+}
+
+pub fn prologue(e: &mut Emitter<'_>) {
+    let (all, bytes) = saved(e);
+    e.frame = Frame { size: (e.a.frame_size + 15) / 16 * 16, saved: bytes };
+    if bytes > 0 {
+        memory::push_pair(e.out, all[0], all[1], bytes);
+    }
+    for pair in 1..bytes / 16 {
+        memory::store_pair(e.out, all[pair as usize * 2], all[pair as usize * 2 + 1], RSP, pair * 16);
+    }
+    control::make_room(e.out, e.frame.size);
+}
+
+fn epilogue(e: &mut Emitter<'_>) {
+    let (all, bytes) = saved(e);
+    if e.frame.size > 0 {
+        memory::point(e.out, RSP, at(RSP, e.frame.size));
+    }
+    for pair in 1..bytes / 16 {
+        memory::load_pair(e.out, all[pair as usize * 2], all[pair as usize * 2 + 1], RSP, pair * 16);
+    }
+    if bytes > 0 {
+        memory::pop_pair(e.out, all[0], all[1], bytes);
+    }
+    control::ret(e.out);
+}
+
+/// A call or a return.
+#[inline(always)]
+pub fn leave(e: &mut Emitter<'_>, op: Op, position: u32) {
+    before_call(e, op, position);
+    make_moves(e.out, e.moves);
+    if op.kind == Kind::Call { call(e, op) } else { epilogue(e) }
+}
+
+/// The arguments are in place. No run goes on after a call for which this function hasn't saved `x30`.
+#[inline(always)]
+fn call(e: &mut Emitter<'_>, op: Op) {
+    match op.x {
+        BY_POINTER => control::call_register(e.out, R10),
+        BY_DESCRIPTOR => {
+            memory::load(e.out, 8, FIRST, at(R10, tables::CODE.cast_unsigned()), false);
+            control::call_register(e.out, FIRST);
+        }
+        _ => {
+            let symbol = symbol(e.b, op.c);
+            control::call_symbol(e.out, symbol);
+        }
+    }
+}

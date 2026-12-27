@@ -1,0 +1,249 @@
+//! Compiles what a program reaches, from Windows's entry and `main` on, and lays it out as an executable.
+
+#![targets("x86_64-linux")]
+
+mod data;
+mod runtime;
+mod slots;
+mod system_calls;
+
+use base::ItemId;
+use codegen::Unit;
+use flat::Backend;
+use image::{CODE, Image, Link, Place};
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::PackedFunction;
+use object::{Code, Field, Symbol};
+use specializer::terms::TermId;
+use specializer::{Declared, Defined, Hint, Library, Policy, Session, Shelf, Written};
+use std::collections::HashMap;
+use system_calls::SystemCalls;
+use x64_backend::Signatures;
+
+/// More would hide the first ones.
+const MOST_PROBLEMS: usize = 40;
+const CODE_ALIGN: u32 = 16;
+
+/// The bytes of an executable that runs the `main` of the crate with this name, or what is wrong.
+pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
+    let mut items = ItemMap::new(CompilationConfig::default());
+    let mut shelf = Shelf::new();
+    let mut calls = SystemCalls::new();
+    for unit in units {
+        for it in unit.declarations() {
+            items.insert(it.id(), &it.item().get());
+            shelf.declare(it.id(), Declared { name: it.name(), declaration: it.item() });
+        }
+        for it in unit.functions() {
+            let function = it.item().get();
+            let is_generic = function.generics.parameter_count > 0;
+            calls.note(function.body);
+            shelf.define(it.id(), Defined {
+                name: it.name(),
+                header: None,
+                body: Some(it.item()),
+                hint: Hint::Unmarked,
+                is_generic,
+            });
+        }
+    }
+    let library = Library::new(&shelf, Vec::new(), CompilationConfig::default());
+    if library.clash().is_some() {
+        return Err(String::from("two items have the same id"));
+    }
+    let main = ItemId::root(name).child("main");
+    if library.function(main).is_none() {
+        return Err(format!("`{}` has no `main`", name));
+    }
+    let start = runtime::function("start");
+    if library.function(start).is_none() {
+        return Err(String::from("`os` is not the one for Windows, which has the runtime"));
+    }
+    let program = Program {
+        items: &items,
+        library: &library,
+        calls,
+        main,
+        backend: Backend::new(),
+        image: Image::new(),
+        places: HashMap::new(),
+        pending: Vec::new(),
+        links: Vec::new(),
+        pointers: Vec::new(),
+        callees: HashMap::new(),
+        problems: Vec::new(),
+    };
+    program.finish(start)
+}
+
+#[derive(Drop)]
+struct Program<'a> {
+    items: &'a ItemMap,
+    library: &'a Library<'a, 'a>,
+    calls: SystemCalls,
+    main: ItemId,
+    backend: Backend,
+    image: Image,
+    /// By a symbol's key. One that has no place yet is in `pending`.
+    places: HashMap<u128, Option<Place>>,
+    /// With who was the first to need it.
+    pending: Vec<(Symbol, String)>,
+    links: Vec<(Place, Link, Symbol)>,
+    pointers: Vec<(Place, Symbol, u64)>,
+    /// The functions that pointers and tables name, by the ids of their code.
+    callees: HashMap<ItemId, TermId>,
+    problems: Vec<String>,
+}
+
+impl<'a> Program<'a> {
+    fn finish(self, start: ItemId) -> Result<Vec<u8>, String> {
+        let mut it = self;
+        let mut session = Session::new(ItemId::root("rattle-arm64"), it.library, Policy::new(specializer::DEFAULT_FUEL));
+        it.need(Symbol::Function(start), "Windows");
+        while let Some((symbol, by)) = it.pending.pop() {
+            if it.place_of(symbol).is_none() {
+                it.define(&mut session, symbol, &by);
+                it.add_instances(&mut session);
+            }
+            if it.problems.len() >= MOST_PROBLEMS {
+                break;
+            }
+        }
+        if !it.problems.is_empty() {
+            return Err(it.problems.join("\nerror: "));
+        }
+        for index in 0..it.links.len() {
+            let (at, how, target) = it.links[index];
+            let to = it.known(target)?;
+            it.image.link(at, how, to);
+        }
+        for index in 0..it.pointers.len() {
+            let (at, target, offset) = it.pointers[index];
+            let to = it.known(target)?;
+            it.image.point(at, to, offset);
+        }
+        let entry = it.known(Symbol::Function(start))?;
+        let Program { image, .. } = it;
+        image.write(entry).map_err(String::from)
+    }
+
+    fn place_of(&self, symbol: Symbol) -> Option<Place> {
+        *self.places.get(&symbol.key())?
+    }
+
+    fn known(&self, symbol: Symbol) -> Result<Place, String> {
+        self.place_of(symbol).ok_or_else(|| format!("{:?} has no place", symbol))
+    }
+
+    fn set_place(&mut self, symbol: Symbol, place: Place) {
+        self.places.insert(symbol.key(), Some(place));
+    }
+
+    fn need(&mut self, symbol: Symbol, by: &str) {
+        if !self.places.contains_key(&symbol.key()) {
+            self.places.insert(symbol.key(), None);
+            self.pending.push((symbol, String::from(by)));
+        }
+    }
+
+    fn refuse(&mut self, who: &str, why: &str) {
+        self.problems.push(format!("{}: {}", who, why));
+    }
+
+    fn define(&mut self, session: &mut Session<'a>, symbol: Symbol, by: &str) {
+        match symbol {
+            Symbol::Function(id) => self.define_function(session, id, by),
+            Symbol::Static(id) => self.define_static(session, id, by),
+            Symbol::ThreadLocal(id) => self.define_thread_local(id, by),
+            Symbol::Descriptors(id) => self.define_descriptor(id, by),
+            Symbol::Thunk(id) => self.define_thunk(session, id, by),
+            Symbol::Runtime(it) => self.define_runtime(it, by),
+            Symbol::Recipe(id) => self.define_table(session, id, by),
+            _ => self.refuse(by, "it needs something that only exists on Linux"),
+        }
+    }
+
+    // ---- Functions
+
+    fn define_function(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
+        let Some(found) = self.library.function(id) else {
+            return self.refuse(by, "it calls a function that isn't there");
+        };
+        let Some(body) = found.body else {
+            return self.refuse(by, &format!("it calls {}, which has no code", found.name.as_str()));
+        };
+        if found.is_generic {
+            return self.refuse(by, &format!("it needs {} for types that aren't known", found.name.as_str()));
+        }
+        let name = found.name.as_str();
+        let written = match session.function(id) {
+            Ok(mut written) => self.add_written(id, name, &mut written),
+            // It stays as it is.
+            Err(_) => Some(body.clone()),
+        };
+        if let Some(packed) = written {
+            self.add_from_mir(session, id, name, &packed);
+        }
+    }
+
+    /// Compiles the functions that code so far calls with types of its own.
+    fn add_instances(&mut self, session: &mut Session<'a>) {
+        while let Some(instance) = session.next_instance() {
+            let name = session.origins().map_or("a function", |it| it.generic.name.as_str());
+            let written = match session.write() {
+                Ok(mut written) => self.add_written(instance.id, name, &mut written),
+                Err(_) => {
+                    self.refuse(name, "it is too large with these types");
+                    None
+                }
+            };
+            if let Some(packed) = written {
+                self.add_from_mir(session, instance.id, name, &packed);
+            }
+        }
+    }
+
+    /// Gives the code as MIR if that has to be read instead, which knows about tables and has other limits.
+    fn add_written(&mut self, id: ItemId, name: &str, written: &mut Written<'_, '_>) -> Option<PackedFunction> {
+        let Some(code) = self.backend.compile_code(written) else {
+            return Some(written.pack());
+        };
+        self.add_code(Symbol::Function(id), &code, name);
+        None
+    }
+
+    fn add_from_mir(&mut self, session: &mut Session<'a>, id: ItemId, name: &str, packed: &PackedFunction) {
+        let function = packed.get();
+        let mut from = self.items;
+        let Ok(layouts) = Layouts::new(&function.generics, &mut from) else {
+            return self.refuse(name, "one of its types isn't there");
+        };
+        match self.backend.compile(id, &function, &layouts, &Signatures::new()) {
+            Some(compiled) => {
+                self.add_code(Symbol::Function(id), &compiled.code, name);
+                let found = self.resolve(session, &function.generics, &compiled.slots, name);
+                self.add_slots(id, &found, name);
+            }
+            None => {
+                let cause = self.backend.cause();
+                self.refuse(name, cause.reason);
+            }
+        }
+    }
+
+    fn add_code(&mut self, symbol: Symbol, code: &Code, name: &str) {
+        let place = self.image.add(CODE, code.bytes(), CODE_ALIGN);
+        self.set_place(symbol, place);
+        for it in code.relocations() {
+            let target = runtime::alias(&self.calls, it.target());
+            let how = match (it.field(), target) {
+                (Field::Near, _) => Link::Branch,
+                (_, Symbol::ThreadLocal(_)) => Link::Local,
+                _ => Link::Address,
+            };
+            self.links.push((Place { offset: place.offset + it.offset(), ..place }, how, target));
+            self.need(target, name);
+        }
+    }
+}

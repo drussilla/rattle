@@ -1,0 +1,107 @@
+//! What code asks of the runtime. Most of it is in `os::windows::runtime`, and the rest are a few
+//! instructions here.
+
+use crate::Program;
+use crate::system_calls::SystemCalls;
+use base::ItemId;
+use image::{CODE, Link, Place};
+use mir::{IntTy, Ty};
+use object::{Runtime, Symbol};
+
+/// A function of the runtime.
+pub fn function(name: &str) -> ItemId {
+    ItemId::root("os").child("windows").child("runtime").child(name)
+}
+
+/// The function that a symbol of Linux's runtime stands for, or the same symbol.
+pub fn alias(calls: &SystemCalls, symbol: Symbol) -> Symbol {
+    let Symbol::Runtime(routine) = symbol else {
+        return symbol;
+    };
+    let name = match routine {
+        Runtime::Copy => "copy",
+        Runtime::Fill => "fill",
+        Runtime::Compare => "compare",
+        Runtime::Remainder => "remainder",
+        Runtime::MapPages => "map_pages",
+        Runtime::UnmapPages => "unmap_pages",
+        Runtime::RemapPages => "remap_pages",
+        Runtime::Spawn => "spawn",
+        Runtime::Wait => "wait",
+        Runtime::Wake => "wake",
+        Runtime::SystemCall(id) if calls.name(id) == Some("report") => "report",
+        _ => return symbol,
+    };
+    Symbol::Function(function(name))
+}
+
+/// `x16` may change on the way to any function.
+const BRANCH: u32 = 0x1400_0000;
+const BRANCH_AND_LINK: u32 = 0x9400_0000;
+const RETURN: u32 = 0xD65F_03C0;
+const SAVE_LINK: u32 = 0xF81F_0FFE;
+const RESTORE_LINK: u32 = 0xF841_07FE;
+
+impl<'a> Program<'a> {
+    pub fn define_runtime(&mut self, routine: Runtime, by: &str) {
+        let symbol = Symbol::Runtime(routine);
+        match routine {
+            Runtime::Table(kind) if kind < tables::ROUTINES => {
+                // Its kind is the argument.
+                let words = [0x5280_0000 | (kind as u32) << 5, BRANCH];
+                self.add_words(symbol, &words, 1, Link::Branch, Symbol::Function(function("abort")));
+            }
+            Runtime::Table(_) => self.refuse(by, "it makes a table while the program runs"),
+            Runtime::SystemCall(id) => {
+                let name = String::from(self.calls.name(id).unwrap_or("something"));
+                self.define_call(symbol, &name, by);
+            }
+            _ => self.refuse(by, "it needs a routine that only exists on Linux"),
+        }
+    }
+
+    fn define_call(&mut self, symbol: Symbol, name: &str, by: &str) {
+        if name == "rattle!main" {
+            self.define_main(symbol);
+        } else if let Some(own) = name.strip_prefix("rattle!address:") {
+            // adrp x0, own; add x0, x0, own; ret
+            self.add_words(symbol, &[0x9000_0000, 0x9100_0000, RETURN], 0, Link::Address, Symbol::Function(function(own)));
+        } else if let Some((library, function)) = name.split_once('!') {
+            // adrp x16, slot; ldr x16, [x16, slot]; br x16
+            let place = self.put_words(&[0x9000_0010, 0xF940_0210, 0xD61F_0200]);
+            self.set_place(symbol, place);
+            let slot = self.image.import(library, function);
+            self.image.link(place, Link::Slot, slot);
+        } else {
+            self.refuse(by, &format!("it calls {}, which Windows doesn't have", name));
+        }
+    }
+
+    /// Runs the program's `main`, and gives 0 if that has no status.
+    fn define_main(&mut self, symbol: Symbol) {
+        let main = self.main;
+        let result = self.library.function(main).and_then(|it| it.body).map(|it| it.get().result);
+        if let Some(Ty::Int(IntTy::U8)) = result {
+            self.add_words(symbol, &[BRANCH], 0, Link::Branch, Symbol::Function(main));
+        } else {
+            let words = [SAVE_LINK, BRANCH_AND_LINK, 0xD280_0000, RESTORE_LINK, RETURN];
+            self.add_words(symbol, &words, 1, Link::Branch, Symbol::Function(main));
+        }
+    }
+
+    /// The instruction with that index refers to the target.
+    fn add_words(&mut self, symbol: Symbol, words: &[u32], index: u32, how: Link, target: Symbol) {
+        let place = self.put_words(words);
+        self.set_place(symbol, place);
+        self.links.push((Place { offset: place.offset + 4 * index, ..place }, how, target));
+        self.need(target, "the runtime");
+    }
+
+    fn put_words(&mut self, words: &[u32]) -> Place {
+        let mut bytes = Vec::with_capacity(4 * words.len());
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        self.image.add(CODE, &bytes, 4)
+    }
+}

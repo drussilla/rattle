@@ -1,0 +1,44 @@
+//! Functions and frames that are too large for the short forms.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+/// TestBackend.ps1 puts 3,000 arms in place of this one.
+#[inline(never)]
+fn arms(which: u32, a: u64, b: u64) -> u64 {
+    match which {
+        4000 => a, // ARMS
+        5000 => b,
+        5002 => a ^ b,
+        u32::MAX => 9,
+        _ => a.wrapping_add(b).wrapping_add(which as u64),
+    }
+}
+
+macro_rules! frame {
+    ($name:ident, $size:literal) => {
+        #[inline(never)]
+        fn $name(depth: u32, seed: u8) -> u64 {
+            let mut room = [seed; $size];
+            let (at, step) = (black_box(1usize), black_box($size / 64usize));
+            room[$size - at] = seed.wrapping_add(1);
+            room[0] = seed.wrapping_add(2);
+            for i in 0..64usize { room[i * step] = room[i * step].wrapping_add(i as u8); }
+            let below = if depth == 0 { 1 } else { $name(depth - 1, seed.wrapping_mul(3)) };
+            let mut sum = below;
+            for i in 0..64usize { sum = sum.wrapping_mul(31).wrapping_add(room[i * step] as u64); }
+            sum.wrapping_mul(31).wrapping_add(room[$size - at] as u64)
+        }
+    };
+}
+
+frame!(five, 5120);
+frame!(forty, 40960);
+frame!(most, 1572864);
+
+fn main() {
+    let mut sum = 0u64;
+    for i in 0..5010u32 { sum = sum.rotate_left(5) ^ arms(black_box(i), 3, i as u64 + 7); }
+    println!("arms {:016x} {}", sum, arms(black_box(u32::MAX), 1, 2));
+    println!("frames {:016x} {:016x} {:016x}", five(black_box(9), 5), forty(black_box(9), 7), most(black_box(9), 11));
+}

@@ -1,0 +1,168 @@
+//! Every operator at each width, on the values where one goes wrong first. A line has the hash of all the
+//! results of one operator.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+fn mix(hash: &mut u64, value: u64) {
+    *hash = (*hash ^ value).wrapping_mul(0x100_0000_01b3).rotate_left(17);
+}
+
+macro_rules! pairs {
+    ($T:ident, $name:literal, $values:expr, $a:ident, $b:ident, $result:expr) => {{
+        let mut hash = 7u64;
+        for it in $values {
+            for other in $values {
+                let ($a, $b): ($T, $T) = (black_box(it), black_box(other));
+                mix(&mut hash, $result as u64);
+            }
+        }
+        println!("{} {} {:016x}", stringify!($T), $name, hash);
+    }};
+}
+
+macro_rules! ones {
+    ($T:ident, $name:literal, $values:expr, $a:ident, $result:expr) => {{
+        let mut hash = 7u64;
+        for it in $values {
+            let $a: $T = black_box(it);
+            mix(&mut hash, $result as u64);
+        }
+        println!("{} {} {:016x}", stringify!($T), $name, hash);
+    }};
+}
+
+macro_rules! width {
+    ($T:ident, $Other:ident, $BITS:literal) => {{
+        let most = $T::MAX;
+        let values: [$T; 12] = [0, 1, 2, 7, 10, most, most - 1, most / 2 + 1, most / 2, $T::MIN, $T::MIN.wrapping_sub(1), (0x5a5a_a5a5_1234_8001u64) as $T];
+        pairs!($T, "add", values, a, b, a.wrapping_add(b));
+        pairs!($T, "sub", values, a, b, a.wrapping_sub(b));
+        pairs!($T, "mul", values, a, b, a.wrapping_mul(b));
+        pairs!($T, "div", values, a, b, if b == 0 { 3 } else { a.wrapping_div(b) });
+        pairs!($T, "rem", values, a, b, if b == 0 { 3 } else { a.wrapping_rem(b) });
+        pairs!($T, "and", values, a, b, a & b);
+        pairs!($T, "or", values, a, b, a | b);
+        pairs!($T, "xor", values, a, b, a ^ b);
+        pairs!($T, "eq", values, a, b, a == b);
+        pairs!($T, "ne", values, a, b, a != b);
+        pairs!($T, "lt", values, a, b, a < b);
+        pairs!($T, "le", values, a, b, a <= b);
+        pairs!($T, "gt", values, a, b, a > b);
+        pairs!($T, "ge", values, a, b, a >= b);
+        pairs!($T, "less_branch", values, a, b, if a < b { println_nothing(1) } else { println_nothing(2) });
+        pairs!($T, "greater_branch", values, a, b, if a > b { println_nothing(1) } else { println_nothing(2) });
+        pairs!($T, "equal_branch", values, a, b, if a == b { println_nothing(1) } else { println_nothing(2) });
+        pairs!($T, "min", values, a, b, if a < b { a } else { b });
+        pairs!($T, "max", values, a, b, if a > b { a } else { b });
+        pairs!($T, "cmp", values, a, b, match a.cmp(&b) { std::cmp::Ordering::Less => 1, std::cmp::Ordering::Equal => 2, std::cmp::Ordering::Greater => 3 });
+        pairs!($T, "add_carry", values, a, b, a.overflowing_add(b).1);
+        pairs!($T, "sub_carry", values, a, b, a.overflowing_sub(b).1);
+        pairs!($T, "mul_carry", values, a, b, a.overflowing_mul(b).1);
+        pairs!($T, "add_checked", values, a, b, match a.checked_add(b) { Some(it) => it, None => 99 });
+        pairs!($T, "sub_checked", values, a, b, match a.checked_sub(b) { Some(it) => it, None => 99 });
+        pairs!($T, "mul_checked", values, a, b, match a.checked_mul(b) { Some(it) => it, None => 99 });
+        pairs!($T, "add_saturating", values, a, b, a.saturating_add(b));
+        pairs!($T, "sub_saturating", values, a, b, a.saturating_sub(b));
+        ones!($T, "neg", values, a, a.wrapping_neg());
+        ones!($T, "not", values, a, !a);
+        ones!($T, "count_ones", values, a, a.count_ones());
+        ones!($T, "leading_zeros", values, a, a.leading_zeros());
+        ones!($T, "trailing_zeros", values, a, a.trailing_zeros());
+        ones!($T, "swap_bytes", values, a, a.swap_bytes());
+        ones!($T, "reverse_bits", values, a, a.reverse_bits());
+        ones!($T, "is_zero", values, a, if a == 0 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "is_one", values, a, if a != 1 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "low_bit", values, a, if a & 1 == 0 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "bits", values, a, if a & 0x5a == 0 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "is_low", values, a, if a < 1 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "is_over_100", values, a, if a > 100 { println_nothing(1) } else { println_nothing(2) });
+        ones!($T, "constants", values, a, a.wrapping_add(1) ^ a.wrapping_sub(100) ^ a.wrapping_mul(9) ^ (a & 0x3c) ^ (a | 0x55));
+        ones!($T, "by_constant", values, a, (a / 10) ^ (a % 10) ^ (a / 8) ^ (a % 16) ^ (a / 7) ^ a.wrapping_mul(8));
+        for amount in [0u32, 1, 3, $BITS - 1, $BITS, $BITS + 1] {
+            let by = black_box(amount);
+            let mut hash = 7u64;
+            for it in values {
+                let a: $T = black_box(it);
+                mix(&mut hash, a.wrapping_shl(by) as u64);
+                mix(&mut hash, a.wrapping_shr(by) as u64);
+                mix(&mut hash, a.rotate_left(by) as u64);
+                mix(&mut hash, a.rotate_right(by) as u64);
+                mix(&mut hash, match a.checked_shl(by) { Some(it) => it as u64, None => 5 });
+            }
+            println!("{} shift {} {:016x}", stringify!($T), amount, hash);
+        }
+        ones!($T, "shifts", values, a, (a << 1) ^ (a >> 1) ^ (a << 5) ^ (a >> 5) ^ (a << ($BITS - 1)) ^ (a >> ($BITS - 1)) ^ a.rotate_left(3));
+        ones!($T, "as u8", values, a, a as u8);
+        ones!($T, "as i8", values, a, a as i8);
+        ones!($T, "as u16", values, a, a as u16);
+        ones!($T, "as i16", values, a, a as i16);
+        ones!($T, "as u32", values, a, a as u32);
+        ones!($T, "as i32", values, a, a as i32);
+        ones!($T, "as i64", values, a, a as i64);
+        ones!($T, "as other", values, a, a as $Other);
+        pairs!($T, "mixed", values, a, b, (a as u8 as u64).wrapping_add(b as i16 as u64) ^ (a.wrapping_add(b) as u64 >> 1));
+    }};
+}
+
+#[inline(never)]
+fn println_nothing(value: u64) -> u64 {
+    black_box(value).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// More forms of an immediate operand than fit in the instructions.
+fn immediates() {
+    let mut hash = 7u64;
+    for it in [0u64, 1, 0xffff_ffff, u64::MAX, 0x8000_0000_0000_0000, 0x1234_5678_9abc_def0] {
+        let a = black_box(it);
+        mix(&mut hash, a.wrapping_add(4095));
+        mix(&mut hash, a.wrapping_add(4096));
+        mix(&mut hash, a.wrapping_add(4097));
+        mix(&mut hash, a.wrapping_add(0xff_f000));
+        mix(&mut hash, a.wrapping_add(0x100_0000));
+        mix(&mut hash, a.wrapping_add(0x1234_5678_9abc));
+        mix(&mut hash, a.wrapping_sub(4096));
+        mix(&mut hash, a & 0xffff_ffff);
+        mix(&mut hash, a & 0xffff_0000);
+        mix(&mut hash, a & 0x1234);
+        mix(&mut hash, a | 0xff00_ff00_ff00_ff00);
+        mix(&mut hash, a ^ 0xffff_ffff_ffff_0000);
+        mix(&mut hash, a ^ 0x0123_4567_89ab_cdef);
+        mix(&mut hash, (a == 0x1234_5678_9abc_def0) as u64);
+        mix(&mut hash, (a < 0x8000_0000_0000_0000) as u64);
+        mix(&mut hash, (a > 0xffff) as u64);
+        mix(&mut hash, ((a as i64) < -5) as u64);
+        mix(&mut hash, ((a as i64) < -5000) as u64);
+        mix(&mut hash, (a as u32).wrapping_add(0xffff_fff0) as u64);
+        mix(&mut hash, (a as u32 & 0xf0f0_f0f0) as u64);
+    }
+    println!("immediates {:016x}", hash);
+}
+
+/// The sums and multiples from which addresses and long chains are made.
+fn chains() {
+    let mut hash = 7u64;
+    let (mut a, mut b, mut c) = (black_box(3u64), black_box(5u64), black_box(7u32));
+    for i in 0..1000u64 {
+        a = a.wrapping_mul(b).wrapping_add(i);
+        b = (b ^ a >> 7).wrapping_add(i * 8 + 16);
+        c = c.wrapping_mul(a as u32).wrapping_sub(b as u32) | 1;
+        if a % 3 == 0 { b = b.wrapping_neg(); }
+        if (c as i32) < 0 && i & 4 != 0 { a ^= c as u64; }
+        mix(&mut hash, a / (c as u64) ^ b % (i + 1) ^ (a as i64 / (i as i64 - 1001)) as u64);
+    }
+    println!("chains {:016x} {} {} {}", hash, a, b, c);
+}
+
+fn main() {
+    width!(u8, i8, 8);
+    width!(i8, u8, 8);
+    width!(u16, i16, 16);
+    width!(i16, u16, 16);
+    width!(u32, i32, 32);
+    width!(i32, u32, 32);
+    width!(u64, i64, 64);
+    width!(i64, u64, 64);
+    immediates();
+    chains();
+}

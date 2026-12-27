@@ -1,0 +1,114 @@
+//! Addresses, and the operations on memory.
+
+use crate::emit::places::{address, fetch, in_own, in_register, whole_address};
+use crate::emit::{FIRST, Place, SECOND, SPARE};
+use crate::encode::memory::{self, Address, at};
+use crate::encode::{Encoder, floats};
+use flat_ir::*;
+
+/// The furthest from `sp` that a copy of any size reaches in place.
+const FURTHEST: u32 = 32000;
+
+#[inline(always)]
+pub fn pointer(out: &mut Encoder, op: Op, base: Place, index: Place, to: u8) {
+    let from = whole_address(out, op, base, index);
+    memory::point(out, to, from);
+}
+
+#[inline(always)]
+pub fn load(out: &mut Encoder, op: Op, base: Place, index: Place, to: u8) {
+    let from = address(out, op, base, index, op.width);
+    if to >= XMM0 {
+        memory::load_float(out, op.width, to, from);
+    } else {
+        memory::load(out, op.width, to, from, op.c != 0);
+    }
+}
+
+pub fn store(out: &mut Encoder, op: Op, base: Place, index: Place, value: Place) {
+    let mut to = address(out, op, base, index, op.width);
+    if to.index == SECOND {
+        // The value needs that register.
+        memory::point(out, FIRST, to);
+        to = at(FIRST, 0);
+    }
+    let from = in_register(out, value, if op.width == VECTOR_BYTES { SPARE } else { SECOND });
+    if from >= XMM0 {
+        memory::store_float(out, op.width, from, to);
+    } else {
+        memory::store(out, op.width, from, to);
+    }
+}
+
+pub fn copy(out: &mut Encoder, size: u32, to: Place, from: Place) {
+    let to = start(out, size, to, FIRST);
+    let from = start(out, size, from, SECOND);
+    // A last word goes by itself. A load that two stores cover has to wait for both.
+    let first = if size % 16 == 8 { size - 8 } else { size };
+    for count in 0..first.div_ceil(16) {
+        let done = (count * 16).min(first - 16);
+        copy_one(out, 16, after(to, done), after(from, done));
+    }
+    if size % 16 == 8 {
+        copy_one(out, 8, after(to, first), after(from, first));
+    }
+}
+
+/// An address from which an instruction can name each part.
+#[inline(always)]
+fn start(out: &mut Encoder, size: u32, pointer: Place, scratch: u8) -> Address {
+    match pointer {
+        Place::Frame(offset) if offset < FURTHEST && offset % 16 == 0 && size % 8 == 0 => at(RSP, offset),
+        _ => at(in_own(out, pointer, scratch), 0),
+    }
+}
+
+#[inline(always)]
+fn after(it: Address, bytes: u32) -> Address {
+    at(it.base, it.offset + bytes)
+}
+
+#[inline(always)]
+fn copy_one(out: &mut Encoder, width: u8, to: Address, from: Address) {
+    memory::load_float(out, width, SPARE, from);
+    memory::store_float(out, width, SPARE, to);
+}
+
+/// Gives the register with the result, of which only the low bytes mean anything.
+pub fn atomic(out: &mut Encoder, op: Op, pointer: Place, operand: Place, new: Place) -> u8 {
+    let word = in_own(out, pointer, FIRST);
+    match op.x {
+        ATOMIC_STORE => {
+            let from = in_register(out, operand, SECOND);
+            memory::sync(out, ATOMIC_STORE, op.width, from, word);
+        }
+        ATOMIC_LOAD => memory::sync(out, ATOMIC_LOAD, op.width, SECOND, word),
+        SWAP | FETCH_ADD => {
+            fetch(out, SECOND, operand);
+            memory::sync(out, op.x, op.width, SECOND, word);
+        }
+        _ => {
+            fetch(out, SECOND, operand);
+            compare_swap(out, op.width, word, new);
+        }
+    }
+    SECOND
+}
+
+#[inline(always)]
+fn compare_swap(out: &mut Encoder, width: u8, word: u8, new: Place) {
+    match new {
+        Place::Register(_) | Place::Constant(0) => {
+            let new = in_register(out, new, FIRST);
+            memory::compare_swap(out, width, SECOND, new, word);
+        }
+        _ => {
+            // This needs a third register, whose own word waits in one for floats.
+            let third = if word == 15 { 14 } else { 15 };
+            floats::from_word(out, 8, SPARE, third);
+            fetch(out, third, new);
+            memory::compare_swap(out, width, SECOND, third, word);
+            floats::to_word(out, 8, third, SPARE);
+        }
+    }
+}

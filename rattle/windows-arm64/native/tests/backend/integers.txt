@@ -1,0 +1,474 @@
+u8 add f2c087e7f5e16b2c
+u8 sub f279b906697dd2b9
+u8 mul c3cc310f03abc963
+u8 div e5869c504a66079a
+u8 rem 991cdf5bc451afa2
+u8 and a3d85e4c4d389d32
+u8 or dd5f3df04453d6d1
+u8 xor 5127456f3c4874cf
+u8 eq 4dda91dbc13d4b6f
+u8 ne 1bc080bca18280bc
+u8 lt d46aab14978bf07e
+u8 le 5554b7d77e2338b8
+u8 gt e1f340b5e623371e
+u8 ge 8e28413727201ac4
+u8 less_branch 5a1eb4ba573e9181
+u8 greater_branch 64097257a5d3324d
+u8 equal_branch ba1711a456522ad2
+u8 min cafb7a8f1bd543ef
+u8 max 5f8ad3866ff72581
+u8 cmp 12b1f8512b4a7582
+u8 add_carry f82af96b62a9a8c4
+u8 sub_carry d46aab14978bf07e
+u8 mul_carry 2cd0e2452d7781f1
+u8 add_checked e6a1ad890600ff4f
+u8 sub_checked f1f75045b90be9fc
+u8 mul_checked 1c0565c90785dafc
+u8 add_saturating c86d76a3ca49f9dd
+u8 sub_saturating b47291543b3d37e8
+u8 neg 373402ec35e1acd3
+u8 not 59ef53233c9d82fd
+u8 count_ones 3519d75696e41e28
+u8 leading_zeros 81232c40233143bf
+u8 trailing_zeros 0cb6a8d505e29ee7
+u8 swap_bytes 38858ad510749ffe
+u8 reverse_bits 0c4ff5a4acdf6138
+u8 is_zero 1ac4e4674020526f
+u8 is_one 70cf862e1b003b8e
+u8 low_bit 32398d8174eb47d2
+u8 bits 131d426fc6a9c2c2
+u8 is_low 1ac4e4674020526f
+u8 is_over_100 bd8fc1ab4c0e0fa8
+u8 constants 10354277ad14b348
+u8 by_constant 1c831d0fabdbbcb8
+u8 shift 0 7cea06529b3b6f2e
+u8 shift 1 5045eb95eda10691
+u8 shift 3 19ffc31893c9dde8
+u8 shift 7 11982af13e861a99
+u8 shift 8 aa24f4e04fd60e1c
+u8 shift 9 f642d3756268e8e6
+u8 shifts da5615be01693e31
+u8 as u8 38858ad510749ffe
+u8 as i8 5bd6061adf6508f9
+u8 as u16 38858ad510749ffe
+u8 as i16 38858ad510749ffe
+u8 as u32 38858ad510749ffe
+u8 as i32 38858ad510749ffe
+u8 as i64 38858ad510749ffe
+u8 as other 5bd6061adf6508f9
+u8 mixed 5daf34232ed1f76b
+i8 add 499a9c962595fc9c
+i8 sub a189da04815e7d28
+i8 mul bcff8b6696e9b51c
+i8 div 91f40f8341516d17
+i8 rem ad14b15c7d31c99f
+i8 and 2ac319fd7773a0f0
+i8 or c242475f56e7b681
+i8 xor dfcbeff547c06268
+i8 eq 269891f41917eed3
+i8 ne 9ccc065bbe8646b7
+i8 lt 26db221592d7a2c7
+i8 le 506d06bc1ad3964f
+i8 gt 0dba0351f9011076
+i8 ge 4a53303acd744f9c
+i8 less_branch 757045ee974f4586
+i8 greater_branch f7aea7e7143aecec
+i8 equal_branch f9fcde7c7cf90f8b
+i8 min bf7c418f8ef5cd23
+i8 max c9c8b0fddbcd6704
+i8 cmp 42968336366373d9
+i8 add_carry 71e982e4f38619b8
+i8 sub_carry a22235b242913ce3
+i8 mul_carry e72fdf38a0120965
+i8 add_checked 08464731405bd6fe
+i8 sub_checked 366c982fa41683eb
+i8 mul_checked a98f274a4493f5bc
+i8 add_saturating 136cb768997b2625
+i8 sub_saturating ea1960a1778b3884
+i8 neg b9ea1b293ff5346b
+i8 not 89005ca9407cb8c3
+i8 count_ones 95b75d0788bdf92d
+i8 leading_zeros c7cb1007c9df4d1f
+i8 trailing_zeros 94b4866c3ef34920
+i8 swap_bytes 1a9eb10cda46efab
+i8 reverse_bits 9411a6e79adedc45
+i8 is_zero ca6c872dca9645bd
+i8 is_one 70cf862e1b003b8e
+i8 low_bit 32398d8174eb47d2
+i8 bits 61d295124df7187d
+i8 is_low 1ac4e4674020526f
+i8 is_over_100 5d214fe2565ede40
+i8 constants 6d9719f82f65c74a
+i8 by_constant 7645c6f3a992d84a
+i8 shift 0 9488632922253c49
+i8 shift 1 6524f6a8c0f85aed
+i8 shift 3 1ae2ff2c72601a6a
+i8 shift 7 7f9d0dc300bad90b
+i8 shift 8 2f5e7f70b7e52dd2
+i8 shift 9 4ea32ee4874b864f
+i8 shifts 429d1f5a50b97b9d
+i8 as u8 267dcc21fa55d737
+i8 as i8 1a9eb10cda46efab
+i8 as u16 d94df47a341a9d59
+i8 as i16 1a9eb10cda46efab
+i8 as u32 63b60ccb618c0658
+i8 as i32 1a9eb10cda46efab
+i8 as i64 1a9eb10cda46efab
+i8 as other 267dcc21fa55d737
+i8 mixed 41a09c44136404e6
+u16 add 84e00fa997317070
+u16 sub eafc006280706b1f
+u16 mul 45cf826bd67795b6
+u16 div 2ce995bd4d117132
+u16 rem e49770e4843f8759
+u16 and b7b1fa14619bca1d
+u16 or 413a50218e41af4d
+u16 xor 3d4aede7064bac8f
+u16 eq 5e4ceb74c3fe311d
+u16 ne 95c15ee5d398472c
+u16 lt 4ff3677a1e6244bf
+u16 le de7b98e269c2d67f
+u16 gt 4d06d70af4550edf
+u16 ge efe92d48f4f03b0f
+u16 less_branch 8931c954723e8336
+u16 greater_branch b2e159dc8ead89c7
+u16 equal_branch 2a7509e6b8a772a5
+u16 min 37d98fe30c6b354c
+u16 max 57993a802cc7351b
+u16 cmp f369068200734a71
+u16 add_carry b2e8577cd94fd512
+u16 sub_carry 4ff3677a1e6244bf
+u16 mul_carry 1b30999f2782e490
+u16 add_checked 1cca582d9f216e6a
+u16 sub_checked 535f669719a9abaf
+u16 mul_checked e5884757b0a4b86e
+u16 add_saturating bed0a7d3506f3067
+u16 sub_saturating ecfef5904828165f
+u16 neg d8301eb9821ff751
+u16 not 1fc4f6eb4738c5e2
+u16 count_ones 5e6218aca3fd17ba
+u16 leading_zeros 50acc89d290e3ff6
+u16 trailing_zeros 07da3f1e7e12359e
+u16 swap_bytes a1f1fbf053d401e2
+u16 reverse_bits ad2a31d365f7d02f
+u16 is_zero 1ac4e4674020526f
+u16 is_one b99898ba591aac2e
+u16 low_bit 32398d8174eb47d2
+u16 bits 131d426fc6a9c2c2
+u16 is_low 1ac4e4674020526f
+u16 is_over_100 ce2d0ae1f50c265e
+u16 constants 9fd2bd89ab6f9fe7
+u16 by_constant f4164371a11c5a0b
+u16 shift 0 30da08d99de1e2e1
+u16 shift 1 503929f79c4410df
+u16 shift 3 995ae8932c06719d
+u16 shift 15 87c3267f64cf133c
+u16 shift 16 6beda239cc462773
+u16 shift 17 7d3881199e6bb370
+u16 shifts e1aedb84425ea829
+u16 as u8 2cb31f2dca201e00
+u16 as i8 835de4e6cc16e01d
+u16 as u16 653d1c65f1137e03
+u16 as i16 d8e22249d325cf37
+u16 as u32 653d1c65f1137e03
+u16 as i32 653d1c65f1137e03
+u16 as i64 653d1c65f1137e03
+u16 as other d8e22249d325cf37
+u16 mixed e8d82786b50b0169
+i16 add 0bd82d75e9c49487
+i16 sub 29f4023fcb728e06
+i16 mul dd8f20b0a6177a30
+i16 div aaa3b1ab6ea473f3
+i16 rem e964824d09924111
+i16 and 4077b3d2d49134e6
+i16 or 20d9f56122d3ef0c
+i16 xor c9e3b1ec708498d0
+i16 eq b38dd0321afc30c0
+i16 ne 4c15d7297776f180
+i16 lt e300548b5b3da5b0
+i16 le 90108d52e13a1b17
+i16 gt 59f9024aa1a86e07
+i16 ge b908d1aff12c95fa
+i16 less_branch 9b8a3ab031af61bf
+i16 greater_branch 17a521f4d2131e42
+i16 equal_branch 753895e3853c4021
+i16 min 2b86689bba4d9a4c
+i16 max a4c8fd7cb1ba4ab9
+i16 cmp b8df81b4018348b0
+i16 add_carry c1714d5d29f880e4
+i16 sub_carry f9b2fb4fc003ba90
+i16 mul_carry 33f4a636fc0959b8
+i16 add_checked ea3c4848b78ce652
+i16 sub_checked 2fa926f1afdf8706
+i16 mul_checked d33cef23352c1b5e
+i16 add_saturating 1634b12c30b516cc
+i16 sub_saturating 8ad2f8be565367ac
+i16 neg 7f128f243aaf8552
+i16 not 39687183b439db58
+i16 count_ones b2e985ccc9423786
+i16 leading_zeros 2759f151efe70c27
+i16 trailing_zeros 95d01a0072892cd6
+i16 swap_bytes 3c839a842333a7d4
+i16 reverse_bits a0f9594a0fa90188
+i16 is_zero ca6c872dca9645bd
+i16 is_one b99898ba591aac2e
+i16 low_bit 32398d8174eb47d2
+i16 bits 131d426fc6a9c2c2
+i16 is_low da33f5f837faeb57
+i16 is_over_100 bd8fc1ab4c0e0fa8
+i16 constants 5e14c07386a3b018
+i16 by_constant 6e7d0415a5e83fd1
+i16 shift 0 9d5bad7dfc0aebd9
+i16 shift 1 38e8cf5dbe03bce3
+i16 shift 3 bb8da4e6565dc1f0
+i16 shift 15 aba434632cf57a79
+i16 shift 16 4b35b692548b544c
+i16 shift 17 2010e4cf640bba1f
+i16 shifts 0ba79efb8a30ec71
+i16 as u8 2cb31f2dca201e00
+i16 as i8 835de4e6cc16e01d
+i16 as u16 12fafabd351d293b
+i16 as i16 d7c1650780e87290
+i16 as u32 bbb6da19af86afc5
+i16 as i32 d7c1650780e87290
+i16 as i64 d7c1650780e87290
+i16 as other 12fafabd351d293b
+i16 mixed 986ab72eb6523c87
+u32 add 2c46650ebc030777
+u32 sub ba158c2f81ccb0dc
+u32 mul 417021c16314e3c8
+u32 div 4ec55473b8ea0763
+u32 rem 5e3cc36d8b388459
+u32 and edff97b731cd968f
+u32 or 56744bcf655a2b42
+u32 xor 347ad5b7b370907d
+u32 eq 5e4ceb74c3fe311d
+u32 ne 95c15ee5d398472c
+u32 lt 0402ce2bb210d630
+u32 le 2e72fe592caa9f07
+u32 gt 4d3a9f1b3048e90f
+u32 ge ffde05b63abd312d
+u32 less_branch 2c39f2527f41ffa1
+u32 greater_branch ad89135e4e655089
+u32 equal_branch 2a7509e6b8a772a5
+u32 min ad0e695ebbbee255
+u32 max f52fcfec35f57cc0
+u32 cmp 846a3348d7487d49
+u32 add_carry d4ca47fe295d7594
+u32 sub_carry 0402ce2bb210d630
+u32 mul_carry 1271dc049a03f229
+u32 add_checked 48c7fb24f22e0d46
+u32 sub_checked 9b72b367451e0642
+u32 mul_checked 6e9d94556673ad2f
+u32 add_saturating a1c4c2c96b249daf
+u32 sub_saturating 1e837a6ea6c8dff1
+u32 neg a6fb42fdc83f132f
+u32 not 2cb0422b26777d6b
+u32 count_ones e61729bf1d90949f
+u32 leading_zeros 15a5523311273a49
+u32 trailing_zeros eb5f771c4cd5d2df
+u32 swap_bytes 476721acc09226ba
+u32 reverse_bits 235d48f08768408f
+u32 is_zero 1ac4e4674020526f
+u32 is_one b99898ba591aac2e
+u32 low_bit 32398d8174eb47d2
+u32 bits 131d426fc6a9c2c2
+u32 is_low 1ac4e4674020526f
+u32 is_over_100 ce2d0ae1f50c265e
+u32 constants c70245965dfbe382
+u32 by_constant 1483b051edb5bd0d
+u32 shift 0 1ebe4d109fca7fc8
+u32 shift 1 82b39f5dae2cb3e5
+u32 shift 3 be37f054be8ab979
+u32 shift 31 d443aeb445447f71
+u32 shift 32 f5535c1e10403147
+u32 shift 33 e7283d46499dd92c
+u32 shifts ab88fe403eafabeb
+u32 as u8 2cb31f2dca201e00
+u32 as i8 835de4e6cc16e01d
+u32 as u16 d3f75990c7708ead
+u32 as i16 a0a21c53cc17209b
+u32 as u32 976bedc1b7c52203
+u32 as i32 900bbbf6f10d735a
+u32 as i64 976bedc1b7c52203
+u32 as other 900bbbf6f10d735a
+u32 mixed f3bc76fa777c1135
+i32 add 5769d952f5b783f2
+i32 sub a9d1103968f802a9
+i32 mul 1fcb0efad489a3cd
+i32 div d5fabe1de3255636
+i32 rem 8f1a267a1fab1cfa
+i32 and bda4abd5cdab92b3
+i32 or 9c8423949a5ae54a
+i32 xor 0dddf775820030e9
+i32 eq b38dd0321afc30c0
+i32 ne 4c15d7297776f180
+i32 lt 22b069ff0bc95cb2
+i32 le 3e24eb73bd79d7a6
+i32 gt d18456bf593bbf48
+i32 ge e099e8d1a65e40b4
+i32 less_branch 73b4c27b1f11dfd3
+i32 greater_branch 8c45b927a0c289c1
+i32 equal_branch 753895e3853c4021
+i32 min 9549b55072dd8eb3
+i32 max 5fa5bdaa005dd00b
+i32 cmp db6cc5a30035a9a7
+i32 add_carry bd2c7fe4e65198c7
+i32 sub_carry a22235b242913ce3
+i32 mul_carry a730757ac1fb20d9
+i32 add_checked 18a363a00e8a5855
+i32 sub_checked f75a145e98d6e7ad
+i32 mul_checked c029c1b7c2bad40e
+i32 add_saturating f4dbb9749a153236
+i32 sub_saturating c9bb71545b9c8e25
+i32 neg 1281e9c2373433e7
+i32 not 981072b03652d2dd
+i32 count_ones 984bdbdd467f5c44
+i32 leading_zeros f30be69365740ba1
+i32 trailing_zeros 1ef9990abbc46949
+i32 swap_bytes f646e9c366242754
+i32 reverse_bits d8842e6a053cbd33
+i32 is_zero ca6c872dca9645bd
+i32 is_one b99898ba591aac2e
+i32 low_bit 32398d8174eb47d2
+i32 bits 131d426fc6a9c2c2
+i32 is_low 1ac4e4674020526f
+i32 is_over_100 ce2d0ae1f50c265e
+i32 constants 46f14a3efea370a2
+i32 by_constant 140ca4096a2e979b
+i32 shift 0 7ec805f86366328c
+i32 shift 1 29d132b2d8e68926
+i32 shift 3 02dedf98bd826e30
+i32 shift 31 50229f0d883d2056
+i32 shift 32 557bb2207218e9bb
+i32 shift 33 1a6940c8fb56f085
+i32 shifts 9e59989ff7e68ec6
+i32 as u8 2cb31f2dca201e00
+i32 as i8 835de4e6cc16e01d
+i32 as u16 d3f75990c7708ead
+i32 as i16 a0a21c53cc17209b
+i32 as u32 49409e9fc2760aab
+i32 as i32 b3a96a0176e50c73
+i32 as i64 b3a96a0176e50c73
+i32 as other 49409e9fc2760aab
+i32 mixed cf5aeb62f420f2e2
+u64 add 789ee4f8734ac356
+u64 sub 7df4dca884aac371
+u64 mul db6e6b18a26bf551
+u64 div e7b4f7c48b8c0673
+u64 rem 78e14935201c18fc
+u64 and 31c4b2a015fb3d69
+u64 or 8dd8c669d2447b71
+u64 xor df73683d5bca7e4c
+u64 eq 5e4ceb74c3fe311d
+u64 ne 95c15ee5d398472c
+u64 lt 0402ce2bb210d630
+u64 le 2e72fe592caa9f07
+u64 gt 4d3a9f1b3048e90f
+u64 ge ffde05b63abd312d
+u64 less_branch 2c39f2527f41ffa1
+u64 greater_branch ad89135e4e655089
+u64 equal_branch 2a7509e6b8a772a5
+u64 min 7f6a925cfbc87b24
+u64 max 3fe55484087342af
+u64 cmp 846a3348d7487d49
+u64 add_carry d4ca47fe295d7594
+u64 sub_carry 0402ce2bb210d630
+u64 mul_carry f5a29e1578f70237
+u64 add_checked ac7edbf32b192591
+u64 sub_checked 8a7648a5d1b9cdef
+u64 mul_checked 5ec5bb1b8e953d10
+u64 add_saturating e8e3a65c1ce88a41
+u64 sub_saturating 51d71de6633c9b88
+u64 neg aaaf6776f68b30c9
+u64 not 552cce6838f151be
+u64 count_ones 5aab3e1e7508a3a1
+u64 leading_zeros 739d197062da3250
+u64 trailing_zeros 3acc223e6cb610fd
+u64 swap_bytes c6ecddab41380613
+u64 reverse_bits 14a2c3c2ff8a4c6f
+u64 is_zero 1ac4e4674020526f
+u64 is_one b99898ba591aac2e
+u64 low_bit 32398d8174eb47d2
+u64 bits 131d426fc6a9c2c2
+u64 is_low 1ac4e4674020526f
+u64 is_over_100 ce2d0ae1f50c265e
+u64 constants a3ddcc627640f60a
+u64 by_constant dc0118c37b5729fc
+u64 shift 0 019564ace3df95b7
+u64 shift 1 9add58a35da05d05
+u64 shift 3 c4ce550add8097b4
+u64 shift 63 b6916a566cf716d9
+u64 shift 64 f6c7867bf1992ce8
+u64 shift 65 0a215a522cee8080
+u64 shifts 78f38f90c5355594
+u64 as u8 2cb31f2dca201e00
+u64 as i8 835de4e6cc16e01d
+u64 as u16 d3f75990c7708ead
+u64 as i16 a0a21c53cc17209b
+u64 as u32 c0a1ace83e8bb206
+u64 as i32 832091d1cc16c91d
+u64 as i64 97fd456d5ec786b2
+u64 as other 97fd456d5ec786b2
+u64 mixed ca34fdb3ee36a002
+i64 add 1f6c5b96e6f2dc6f
+i64 sub 8d7683726c58d4df
+i64 mul d5b19be01a0dda3e
+i64 div 3dbde526f48f12a1
+i64 rem 3efca49eb1a99a52
+i64 and 8bdef476ba3b39e6
+i64 or 91c140e414f5751a
+i64 xor e77d505a84a69cf2
+i64 eq b38dd0321afc30c0
+i64 ne 4c15d7297776f180
+i64 lt 87552bf44d810e2e
+i64 le c6cd9acbedd632d2
+i64 gt a3c4581803888660
+i64 ge 846a19b24035c44a
+i64 less_branch 1963bd04d720b3da
+i64 greater_branch bbdf2754e4c508c1
+i64 equal_branch 753895e3853c4021
+i64 min 74671c2195798392
+i64 max 8a555b38dd969073
+i64 cmp 20e2774f197ba77b
+i64 add_carry d2c586ab7abf4913
+i64 sub_carry a22235b242913ce3
+i64 mul_carry 33f4a636fc0959b8
+i64 add_checked f6e4ccceb22070a2
+i64 sub_checked b376a7dcd9ed13c6
+i64 mul_checked e4a89dfe15de3923
+i64 add_saturating 9f40b06c12ecc42c
+i64 sub_saturating d3a8efbe0f8680fb
+i64 neg 31238e61f47b258a
+i64 not cbc8ba70437090de
+i64 count_ones 7b845469f728fc5d
+i64 leading_zeros 76a8773346317ef6
+i64 trailing_zeros 42ef44d9924c7593
+i64 swap_bytes c148eeed60994fad
+i64 reverse_bits acdf1b3ca73cb624
+i64 is_zero ca6c872dca9645bd
+i64 is_one b99898ba591aac2e
+i64 low_bit 32398d8174eb47d2
+i64 bits 131d426fc6a9c2c2
+i64 is_low 1ac4e4674020526f
+i64 is_over_100 ce2d0ae1f50c265e
+i64 constants d2db41ff18d161ff
+i64 by_constant dc1a1d3d78d0ba1b
+i64 shift 0 94ebf243edec289e
+i64 shift 1 2c1177b16b3f897f
+i64 shift 3 8a593a873996b911
+i64 shift 63 8290574a00b6b726
+i64 shift 64 b2645668a1c514a1
+i64 shift 65 316d320298dcccf7
+i64 shifts cbaf0618bc4bb6ed
+i64 as u8 2cb31f2dca201e00
+i64 as i8 835de4e6cc16e01d
+i64 as u16 d3f75990c7708ead
+i64 as i16 a0a21c53cc17209b
+i64 as u32 c0a1ace83e8bb206
+i64 as i32 832091d1cc16c91d
+i64 as i64 362e6b6730fdd1be
+i64 as other 362e6b6730fdd1be
+i64 mixed 371287d4c07a0aa5
+immediates 93ea03b9222118a8
+chains 6ebf1e8c1850d075 4465640455609904389 118867722437254368 1987411095

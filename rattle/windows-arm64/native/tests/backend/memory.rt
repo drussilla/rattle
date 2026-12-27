@@ -1,0 +1,168 @@
+//! Loads, stores and copies of each size, through each form of address.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+fn mix(hash: &mut u64, value: u64) {
+    *hash = (*hash ^ value).wrapping_mul(0x100_0000_01b3).rotate_left(17);
+}
+
+fn of_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 7u64;
+    for it in bytes { mix(&mut hash, *it as u64); }
+    hash
+}
+
+#[derive(Clone, Copy)]
+struct Mixed {
+    a: u8,
+    b: i8,
+    c: u16,
+    d: i16,
+    e: u32,
+    f: i32,
+    g: u64,
+    h: [u8; 3],
+    i: (u64, u32),
+    j: bool,
+}
+
+#[inline(never)]
+fn fields(it: &mut Mixed, by: u64) -> u64 {
+    it.a = it.a.wrapping_add(by as u8);
+    it.b = it.b.wrapping_sub(by as i8);
+    it.c ^= by as u16;
+    it.d = it.d.wrapping_mul(by as i16);
+    it.e = it.e.wrapping_add(it.c as u32);
+    it.f = it.f.wrapping_add(it.d as i32);
+    it.g = it.g.wrapping_add(it.f as i64 as u64);
+    it.h[(by % 3) as usize] = it.a;
+    it.i = (it.i.0 ^ it.g, it.i.1.wrapping_add(it.b as u32));
+    it.j = !it.j;
+    let copy = *it;
+    it.g ^ copy.i.0 ^ copy.h[1] as u64 ^ copy.i.1 as u64 ^ (copy.j as u64) << 40
+}
+
+macro_rules! indexed {
+    ($T:ident) => {{
+        let mut list = [0 as $T; 40];
+        let at = black_box(5usize);
+        let mut hash = 7u64;
+        for i in 0..40usize { list[i] = (i as u64).wrapping_mul(0x1234_5678_9abc_def1) as $T; }
+        for i in 0..30usize {
+            list[i + 2] = list[i] ^ list[at + i];
+            list[39 - i] = list[39 - i].wrapping_add(list[i]);
+            let small = black_box(i as u8);
+            mix(&mut hash, list[small as usize] as u64);
+            mix(&mut hash, list[(small as u32 + 1) as usize] as u64);
+        }
+        for it in list.iter() { mix(&mut hash, *it as u64); }
+        println!("indexed {} {:016x}", stringify!($T), hash);
+    }};
+}
+
+#[repr(C)]
+struct Far { first: [u64; 3], middle: [u8; 40001], last: [u32; 9] }
+
+/// Offsets that fit no immediate, or only a scaled one.
+#[inline(never)]
+fn far(it: &mut Far, at: usize) -> u64 {
+    it.middle[40000] = it.middle[4095].wrapping_add(at as u8);
+    it.middle[4096] ^= 3;
+    it.middle[at] = 77;
+    it.last[8] = it.last[1].wrapping_add(it.first[2] as u32);
+    it.last[at] = it.last[at].wrapping_add(it.last[8]);
+    it.first[2] ^ it.last[at] as u64 ^ it.middle[at + 40000 - 5] as u64 ^ it.last[8] as u64
+}
+
+macro_rules! unaligned {
+    ($bytes:ident, $hash:ident, $T:ident) => {
+        for at in [0usize, 1, 3, 255, 256, 257] {
+            unsafe {
+                let start = $bytes.as_mut_ptr().add(black_box(at)) as *mut $T;
+                let old = start.read_unaligned();
+                start.write_unaligned(old ^ (0x0102_0408_1020_4080_1122_3344_5566_7788u128 as $T));
+                mix(&mut $hash, old as u64);
+            }
+        }
+        unsafe {
+            let start = $bytes.as_mut_ptr().add(black_box(300));
+            let (low, high) = (start.sub(1) as *mut $T, start.add(13) as *mut $T);
+            high.write_unaligned(low.read_unaligned() ^ 1);
+            let (low, high) = (start.sub(256) as *mut $T, start.sub(257) as *mut $T);
+            high.write_unaligned(low.read_unaligned() ^ 1);
+        }
+    };
+}
+
+macro_rules! whole {
+    ($from:ident, $($size:literal),+) => {$({
+        let mut to = [[9u8; $size]; 3];
+        let source: [u8; $size] = black_box({ let mut it = [0u8; $size]; for i in 0..$size { it[i] = $from[i + 3]; } it });
+        let at = black_box(1usize);
+        to[at] = source;
+        let moved = to[at];
+        to[0] = moved;
+        to[0][$size - 1] ^= 1;
+        let is_same = to[0] == to[1];
+        let filled = [black_box(0x6bu8); $size];
+        println!("whole {} {:016x} {:016x} {:016x} {} {:016x}", $size, of_bytes(&to[0]), of_bytes(&to[1]), of_bytes(&to[2]), is_same, of_bytes(&filled));
+    })+};
+}
+
+fn runs(from: &[u8; 600]) {
+    let mut hash = 7u64;
+    for size in 0..=257usize {
+        let size = black_box(size);
+        let mut to = [1u8; 300];
+        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr().add(5), to.as_mut_ptr().add(7), size) };
+        mix(&mut hash, of_bytes(&to));
+        unsafe { std::ptr::write_bytes(to.as_mut_ptr().add(9), 0xc3, size) };
+        mix(&mut hash, of_bytes(&to));
+        let mut both = *from;
+        unsafe {
+            let start = both.as_mut_ptr();
+            std::ptr::copy(start.add(20), start.add(27), size);
+            std::ptr::copy(start.add(40), start.add(33), size);
+        }
+        mix(&mut hash, of_bytes(&both));
+        let other = both;
+        both[size] ^= 0x80;
+        let order = both[..size + 1].cmp(&other[..size + 1]);
+        mix(&mut hash, match order { std::cmp::Ordering::Less => 1, std::cmp::Ordering::Equal => 2, std::cmp::Ordering::Greater => 3 });
+        mix(&mut hash, (both[..size] == other[..size]) as u64);
+    }
+    println!("runs {:016x}", hash);
+}
+
+fn main() {
+    let mut mixed = Mixed { a: 250, b: -3, c: 65530, d: -300, e: 5, f: -6, g: 1 << 60, h: [1, 2, 3], i: (4, 5), j: false };
+    let mut hash = 7u64;
+    for i in 0..50 { mix(&mut hash, fields(&mut mixed, i * 77)); }
+    println!("fields {:016x}", hash);
+
+    indexed!(u8);
+    indexed!(i8);
+    indexed!(u16);
+    indexed!(i16);
+    indexed!(u32);
+    indexed!(i32);
+    indexed!(u64);
+    indexed!(i64);
+
+    let mut it = Far { first: [1, 2, 3], middle: [6; 40001], last: [8; 9] };
+    println!("far {} {}", far(&mut it, black_box(5)), far(&mut it, black_box(0)));
+
+    let mut from = [0u8; 600];
+    for i in 0..600usize { from[i] = (i * 31 % 251) as u8; }
+    let mut bytes = from;
+    let mut hash = 7u64;
+    unaligned!(bytes, hash, u8);
+    unaligned!(bytes, hash, u16);
+    unaligned!(bytes, hash, u32);
+    unaligned!(bytes, hash, u64);
+    unaligned!(bytes, hash, u128);
+    println!("unaligned {:016x} {:016x}", hash, of_bytes(&bytes));
+    whole!(from, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129, 200, 255, 256, 257, 400);
+    runs(&from);
+}

@@ -1,0 +1,231 @@
+//! The operations on words. Where the result goes may be where an operand is, so nothing is written there
+//! while an operand is still to be read.
+
+use crate::emit::places::{fetch, in_own, in_register, is_in};
+use crate::emit::{FIRST, Place, SECOND, SPARE};
+use crate::encode::memory::{self, at};
+use crate::encode::{Encoder, control, floats, vectors, words};
+use flat_ir::*;
+use object::Symbol;
+
+#[inline(always)]
+fn bits_of(width: u8) -> u8 {
+    if width == 8 { 64 } else { 32 }
+}
+
+/// Some low bytes, with zeros above them.
+pub fn low_part(out: &mut Encoder, to: u8, from: Place, width: u8) {
+    if let Place::Constant(word) = from {
+        return words::constant(out, to, word & mask(width));
+    }
+    let own = in_own(out, from, to);
+    if width < 8 {
+        words::extract(out, false, to, own, 0, width * 8);
+    } else {
+        fetch(out, to, Place::Register(own));
+    }
+}
+
+/// `classes` are those of the word and the part.
+pub fn insert(out: &mut Encoder, op: Op, classes: (u8, u8), word: Place, part: Place, to: u8) {
+    let (start, bits) = (op.x * 8, op.width * 8);
+    let mut own = in_register(out, part, SECOND);
+    if bits >= 64 {
+        fetch(out, to, Place::Register(own));
+    } else if let Place::Constant(0) = word {
+        words::lift(out, to, own, start, bits);
+    } else if classes.0 <= op.x {
+        // Nothing is where the part goes, or above that.
+        if op.d == 0 && classes.1 > op.width && op.x + op.width < 8 {
+            words::extract(out, false, SECOND, own, 0, bits);
+            own = SECOND;
+        }
+        let word = in_register(out, word, FIRST);
+        words::alu_shifted(out, OR, 8, to, word, own, start);
+    } else {
+        if own == to && !is_in(word, to) {
+            fetch(out, SECOND, Place::Register(own));
+            own = SECOND;
+        }
+        fetch(out, to, word);
+        words::insert(out, to, own, start, bits);
+    }
+}
+
+#[inline(always)]
+pub fn extend(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    if let Place::Slot(slot) = value
+        && memory::is_near(at(RSP, slot), op.width)
+    {
+        return memory::load(out, op.width, to, at(RSP, slot), op.x != 0);
+    }
+    let from = in_own(out, value, FIRST);
+    words::extend(out, to, from, op.width, op.x != 0);
+}
+
+/// Compares two words, and gives the processor's condition for that one.
+pub fn weigh(out: &mut Encoder, condition: u8, width: u8, left: Place, right: Place) -> u8 {
+    let holds = control::condition(condition);
+    if width >= 4 {
+        let left = in_own(out, left, FIRST);
+        if let Place::Constant(word) = right
+            && words::immediate(out, CMP, width, FIRST, left, word)
+        {
+            return holds;
+        }
+        let right = in_register(out, right, SECOND);
+        words::alu(out, CMP, width, FIRST, left, right);
+    } else if let Place::Constant(word) = right
+        && condition >= BELOW
+    {
+        let is_signed = condition >= LESS;
+        let left = in_own(out, left, FIRST);
+        words::extend(out, FIRST, left, width, is_signed);
+        let word = extended(word, width, is_signed);
+        if !words::immediate(out, CMP, 4, FIRST, FIRST, word) {
+            words::constant(out, SECOND, word);
+            words::alu(out, CMP, 4, FIRST, FIRST, SECOND);
+        }
+    } else {
+        // At the top of four bytes, they set the flags as they would by themselves.
+        let above = 32 - width * 8;
+        let left = in_register(out, left, FIRST);
+        let right = in_register(out, right, SECOND);
+        words::shift(out, SHL, 4, FIRST, left, above);
+        words::alu_shifted(out, CMP, 4, FIRST, FIRST, right, above);
+    }
+    holds
+}
+
+pub fn from_comparison(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) {
+    let holds = weigh(out, op.x, op.width, left, right);
+    words::set(out, holds, to);
+}
+
+/// Jumps if the comparison holds. `class` says how many bytes of the left word may be other than zero.
+#[inline(always)]
+pub fn branch(out: &mut Encoder, op: Op, condition: u8, class: u8, left: Place, right: Place, label: Label) {
+    if let Place::Constant(word) = right
+        && word & mask(op.width) == 0
+        && condition / 2 == EQUAL / 2
+    {
+        let mut own = in_register(out, left, FIRST);
+        if op.width < 4 && class > op.width {
+            words::extend(out, FIRST, own, op.width, false);
+            own = FIRST;
+        }
+        return out.jump_if_zero(condition == EQUAL, op.width, own, label);
+    }
+    let holds = weigh(out, condition, op.width, left, right);
+    out.jump(holds, label);
+}
+
+/// An `Alu` or a `Multiply`.
+pub fn binary(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) {
+    let is_sub = op.kind == Kind::Alu && op.x == SUB;
+    let (left, right) = match left {
+        Place::Constant(_) if !is_sub => (right, left),
+        _ => (left, right),
+    };
+    if let Place::Constant(word) = right {
+        let own = in_own(out, left, FIRST);
+        return with_constant(out, op, own, word & mask(op.width), to);
+    }
+    let left = in_register(out, left, FIRST);
+    let right = in_register(out, right, SECOND);
+    if op.kind == Kind::Multiply {
+        words::multiply(out, op.width, to, left, right);
+    } else {
+        words::alu(out, op.x, op.width, to, left, right);
+    }
+}
+
+fn with_constant(out: &mut Encoder, op: Op, left: u8, word: u64, to: u8) {
+    if op.kind == Kind::Alu {
+        if !words::immediate(out, op.x, op.width, to, left, word) {
+            let right = in_register(out, Place::Constant(word), SECOND);
+            words::alu(out, op.x, op.width, to, left, right);
+        }
+    } else if word > 1 && (word - 1).is_power_of_two() {
+        // One more than a power of two.
+        words::alu_shifted(out, ADD, op.width, to, left, left, byte((word - 1).trailing_zeros()));
+    } else {
+        let right = in_register(out, Place::Constant(word), SECOND);
+        words::multiply(out, op.width, to, left, right);
+    }
+}
+
+pub fn address_of(out: &mut Encoder, symbol: Symbol, is_local: bool, to: u8) {
+    if is_local {
+        control::local_address_of(out, to, symbol);
+    } else {
+        control::address_of(out, to, symbol);
+    }
+}
+
+pub fn shift_by_constant(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    let from = in_register(out, value, FIRST);
+    let count = byte(op.d) % bits_of(op.width);
+    if count == 0 {
+        words::mov(out, op.width, to, from);
+    } else {
+        words::shift(out, op.x, op.width, to, from, count);
+    }
+}
+
+pub fn shift_by_value(out: &mut Encoder, op: Op, value: Place, count: Place, to: u8) {
+    let from = in_register(out, value, FIRST);
+    let count = in_register(out, count, SECOND);
+    words::shift_by(out, op.x, op.width, to, from, count);
+}
+
+/// The operation counts to the left, and the instruction to the right.
+pub fn rotate(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    let from = in_register(out, value, FIRST);
+    let bits = bits_of(op.width);
+    words::rotate(out, op.width, to, from, (bits - byte(op.d) % bits) % bits);
+}
+
+pub fn count(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    let from = in_register(out, value, FIRST);
+    match op.x {
+        LEADING_ZEROS => words::leading_zeros(out, op.width, to, from),
+        TRAILING_ZEROS => {
+            words::reverse_bits(out, op.width, FIRST, from);
+            words::leading_zeros(out, op.width, to, FIRST);
+        }
+        SWAP_BYTES => words::swap_bytes(out, op.width, to, from),
+        _ => {
+            floats::from_word(out, op.width, SPARE, from);
+            vectors::one(out, vectors::CNT, 1, SPARE, SPARE);
+            vectors::one(out, vectors::ADDV, 1, SPARE, SPARE);
+            floats::to_word(out, 4, to, SPARE);
+        }
+    }
+}
+
+pub fn multiply_high(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) {
+    let left = in_register(out, left, FIRST);
+    let right = in_register(out, right, SECOND);
+    words::multiply_high(out, op.x == SIGNED, to, left, right);
+}
+
+/// The processor has no remainder, so that is what the quotient's product leaves.
+pub fn divide(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) {
+    let is_signed = op.x & SIGNED != 0;
+    let own = in_register(out, left, FIRST);
+    let by = in_register(out, right, SECOND);
+    if op.x & REMAINDER == 0 {
+        return words::divide(out, is_signed, op.width, to, own, by);
+    }
+    for quotient in [to, FIRST, SECOND] {
+        if quotient != own && quotient != by {
+            words::divide(out, is_signed, op.width, quotient, own, by);
+            return words::multiply_sub(out, op.width, to, quotient, by, own);
+        }
+    }
+    words::divide(out, is_signed, op.width, FIRST, own, by);
+    words::multiply(out, op.width, FIRST, FIRST, by);
+    fetch(out, SECOND, left);
+    words::alu(out, SUB, op.width, to, SECOND, FIRST);
+}

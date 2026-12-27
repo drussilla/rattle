@@ -100,6 +100,57 @@ pub fn on_fault(information: *const *const u8) -> i32 {
     calls::terminate(FAULTED)
 }
 
+
+// ---- Runs of bytes
+
+/// These three are what the back end calls for an operation of MIR on a run of bytes. None of them has such an
+/// operation, as that would call it again.
+pub unsafe fn copy(to: *mut u8, from: *const u8, count: usize) {
+    unsafe {
+        if count > 32 {
+            calls::move_memory(to, from, count);
+        } else if count > 16 {
+            let last = count - 16;
+            let first = *(from as *const [u64; 2]);
+            let second = *(from.add(last) as *const [u64; 2]);
+            *(to as *mut [u64; 2]) = first;
+            *(to.add(last) as *mut [u64; 2]) = second;
+        } else if count >= 8 {
+            let last = count - 8;
+            let first = *(from as *const u64);
+            let second = *(from.add(last) as *const u64);
+            *(to as *mut u64) = first;
+            *(to.add(last) as *mut u64) = second;
+        } else if count >= 4 {
+            let last = count - 4;
+            let first = *(from as *const u32);
+            let second = *(from.add(last) as *const u32);
+            *(to as *mut u32) = first;
+            *(to.add(last) as *mut u32) = second;
+        } else if count > 0 {
+            let first = *from;
+            let middle = *from.add(count / 2);
+            let last = *from.add(count - 1);
+            *to = first;
+            *to.add(count / 2) = middle;
+            *to.add(count - 1) = last;
+        }
+    }
+}
+
+pub unsafe fn fill(to: *mut u8, byte: u8, count: usize) {
+    if count > 0 {
+        unsafe { calls::set_memory(to, byte, count) };
+    }
+}
+
+/// Less than, equal to or greater than zero, by the first bytes that differ.
+pub unsafe fn compare(left: *const u8, right: *const u8, count: usize) -> isize {
+    if count == 0 { return 0; }
+    let order = unsafe { calls::compare_memory(left, right, count) };
+    (order > 0) as isize - (order < 0) as isize
+}
+
 // ---- Pages
 
 const PAGE: usize = 4096;

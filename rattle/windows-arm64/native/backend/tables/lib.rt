@@ -1,0 +1,139 @@
+//! What a function or a static asks of the tables for types and witnesses.
+//!
+//! Upstream fills a function's slots when it first runs. Here each slot is a constant in the file,
+//! since a function that has a table has no parameters, so this only notes what goes in each.
+
+#![targets("x86_64-linux")]
+
+use base::ItemId;
+use mir::{GenericArg, Generics, List, TermIndex};
+use object::{Runtime, Symbol};
+
+/// A descriptor points this far past the word with its code.
+pub const CODE: i32 = -8;
+/// A table's own address, by which two witnesses are compared.
+pub const WITNESS: i32 = 0;
+/// The descriptors of the methods go down from here, and the tables of the parts go up.
+pub const FIRST_METHOD: i32 = -8;
+pub const FIRST_PART: i32 = 8;
+/// In a type's table.
+pub const SIZE: i32 = -8;
+pub const ALIGN_LOG: i32 = -16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A generic argument comes from a table, so it isn't known.
+    TableArgument,
+}
+
+/// What upstream has routines for. A program that reaches one doesn't build.
+#[derive(Clone, Copy)]
+pub enum Routine {
+    Start,
+    Method,
+}
+
+impl Routine {
+    pub fn symbol(self) -> Symbol {
+        Symbol::Runtime(Runtime::Table(ROUTINES + self as u8))
+    }
+}
+
+/// The numbers below are those of aborts.
+pub const ROUTINES: u8 = 16;
+
+/// What a slot holds. The numbers are those of terms of whoever has the slot.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub enum Wanted {
+    Term(TermIndex),
+    Vtable(TermIndex),
+    Callee(ItemId, Vec<TermIndex>),
+    Method(TermIndex, u32, Vec<TermIndex>),
+}
+
+/// Each request gives an offset from the owner's `Symbol::Shortcut`.
+#[derive(Drop)]
+pub struct Slots {
+    wanted: Vec<Wanted>,
+}
+
+impl Slots {
+    pub fn new() -> Slots {
+        Slots { wanted: Vec::new() }
+    }
+
+    pub fn wanted(&self) -> &[Wanted] {
+        &self.wanted
+    }
+
+    pub fn start(&mut self, _generics: &Generics<'_>) -> Result<(), Error> {
+        self.wanted.clear();
+        Ok(())
+    }
+
+    /// Nothing has to run before a slot is read.
+    pub fn reserve_ready(&mut self) {}
+
+    pub fn has_steps(&self) -> bool {
+        self.wanted.len() > 0
+    }
+
+    pub fn term(&mut self, term: TermIndex) -> Result<i32, Error> {
+        self.ask(Wanted::Term(term))
+    }
+
+    pub fn vtable(&mut self, witness: TermIndex) -> Result<i32, Error> {
+        self.ask(Wanted::Vtable(witness))
+    }
+
+    pub fn callee(&mut self, id: ItemId, arguments: List<'_, GenericArg>) -> Result<i32, Error> {
+        let terms = known(arguments)?;
+        self.ask(Wanted::Callee(id, terms))
+    }
+
+    pub fn method(&mut self, witness: TermIndex, index: u32, more: List<'_, GenericArg>) -> Result<i32, Error> {
+        let terms = known(more)?;
+        self.ask(Wanted::Method(witness, index, terms))
+    }
+
+    /// Like `callee`, for generic arguments that are these terms.
+    pub fn instance(&mut self, id: ItemId, terms: List<'_, TermIndex>) -> Result<i32, Error> {
+        self.ask(Wanted::Callee(id, terms.collect()))
+    }
+
+    /// The number of the slot that `vtable` added.
+    pub fn find_vtable(&self, witness: TermIndex) -> Option<usize> {
+        self.find(&Wanted::Vtable(witness))
+    }
+
+    /// The number of the slot that `instance` added.
+    pub fn find_instance(&self, id: ItemId, terms: List<'_, TermIndex>) -> Option<usize> {
+        self.find(&Wanted::Callee(id, terms.collect()))
+    }
+
+    fn find(&self, wanted: &Wanted) -> Option<usize> {
+        self.wanted.iter().position(|it| it == wanted)
+    }
+
+    fn ask(&mut self, wanted: Wanted) -> Result<i32, Error> {
+        let index = match self.find(&wanted) {
+            Some(index) => index,
+            None => {
+                self.wanted.push(wanted);
+                self.wanted.len() - 1
+            }
+        };
+        Ok(8 * index as i32)
+    }
+}
+
+fn known(arguments: List<'_, GenericArg>) -> Result<Vec<TermIndex>, Error> {
+    let mut terms = Vec::new();
+    for argument in arguments {
+        match argument {
+            GenericArg::Known(term) => terms.push(term),
+            _ => return Err(Error::TableArgument),
+        }
+    }
+    Ok(terms)
+}

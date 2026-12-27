@@ -1,0 +1,130 @@
+//! What functions and statics read from tables: those of types and witnesses, and descriptors.
+//!
+//! A type's table has its size and alignment below its address. That of a witness has the descriptors of its
+//! methods there. At the address is the address itself, and then come the tables of its parts.
+
+use crate::Program;
+use base::ItemId;
+use image::{CONSTANTS, Place};
+use mir::{Generics, TermIndex};
+use object::Symbol;
+use specializer::Session;
+use specializer::terms::TermId;
+use tables::{Slots, Wanted};
+
+/// Where a pointer to a descriptor points, from the start of its word.
+const PAST_CODE: u64 = 8;
+
+/// Nothing else here has a recipe.
+fn table(term: TermId) -> Symbol {
+    Symbol::Recipe(ItemId::from_bits(term as u64))
+}
+
+impl<'a> Program<'a> {
+    /// What each slot holds. The slots' terms are those of `generics`.
+    pub fn resolve(
+        &mut self,
+        session: &mut Session<'a>,
+        generics: &Generics<'_>,
+        slots: &Slots,
+        name: &str,
+    ) -> Vec<(Symbol, u64)> {
+        let mut found = Vec::new();
+        if slots.wanted().is_empty() {
+            return found;
+        }
+        let terms = session.close(generics);
+        for wanted in slots.wanted() {
+            match self.resolve_one(session, &terms, wanted) {
+                Some(target) => found.push(target),
+                None => {
+                    self.refuse(name, "it uses a type, a trait's method or a generic function that isn't known here");
+                    found.push((Symbol::Static(ItemId::input_bounds()), 0));
+                }
+            }
+        }
+        found
+    }
+
+    fn resolve_one(&mut self, session: &mut Session<'a>, terms: &[TermId], wanted: &Wanted) -> Option<(Symbol, u64)> {
+        match wanted {
+            Wanted::Term(term) | Wanted::Vtable(term) => {
+                let term = *terms.get(*term as usize)?;
+                (term != flat_ir::NONE).then_some((table(term), 0))
+            }
+            Wanted::Callee(id, arguments) => {
+                let callee = session.callee(*id, &pick(terms, arguments)?)?;
+                self.descriptor_of(session, callee)
+            }
+            Wanted::Method(witness, index, arguments) => {
+                let witness = *terms.get(*witness as usize)?;
+                let callee = session.method(witness, *index, &pick(terms, arguments)?)?;
+                self.descriptor_of(session, callee)
+            }
+        }
+    }
+
+    fn descriptor_of(&mut self, session: &mut Session<'a>, callee: TermId) -> Option<(Symbol, u64)> {
+        let id = session.request(callee)?;
+        self.callees.insert(id, callee);
+        Some((Symbol::Descriptors(id), PAST_CODE))
+    }
+
+    /// The function's slots, as a list of addresses.
+    pub fn add_slots(&mut self, owner: ItemId, found: &[(Symbol, u64)], name: &str) {
+        if found.is_empty() {
+            return;
+        }
+        let place = self.image.reserve(CONSTANTS, 8 * found.len() as u32, 8);
+        self.set_place(Symbol::Shortcut(owner), place);
+        for index in 0..found.len() {
+            self.point(Place { offset: place.offset + 8 * index as u32, ..place }, found[index], name);
+        }
+    }
+
+    pub fn point(&mut self, at: Place, target: (Symbol, u64), name: &str) {
+        self.pointers.push((at, target.0, target.1));
+        self.need(target.0, name);
+    }
+
+    pub fn define_table(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
+        let term = id.to_bits() as TermId;
+        if let Some(members) = session.members(term) {
+            let below = 8 * members.methods.len() as u32;
+            let size = below + 8 + 8 * members.parts.len() as u32;
+            let start = self.image.reserve(CONSTANTS, size, 8);
+            let place = Place { offset: start.offset + below, ..start };
+            self.set_place(table(term), place);
+            self.point(place, (table(term), 0), by);
+            for index in 0..members.methods.len() {
+                let Some(callee) = members.methods[index] else { continue };
+                match self.descriptor_of(session, callee) {
+                    Some(target) => {
+                        self.point(Place { offset: place.offset - 8 * (index as u32 + 1), ..place }, target, by)
+                    }
+                    None => self.refuse(by, "a method behind its `dyn` is too deep, or has a type without a layout"),
+                }
+            }
+            for index in 0..members.parts.len() {
+                let Some(part) = members.parts[index] else { continue };
+                self.point(Place { offset: place.offset + 8 * (index as u32 + 1), ..place }, (table(part), 0), by);
+            }
+        } else if let Some((size, align)) = session.layout(term) {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&(align.trailing_zeros() as u64).to_le_bytes());
+            bytes[8..].copy_from_slice(&size.to_le_bytes());
+            let start = self.image.add(CONSTANTS, &bytes, 8);
+            self.set_place(table(term), Place { offset: start.offset + 16, ..start });
+        } else {
+            self.refuse(by, "it needs the table of something that has none");
+        }
+    }
+}
+
+fn pick(terms: &[TermId], indices: &[TermIndex]) -> Option<Vec<TermId>> {
+    let mut picked = Vec::with_capacity(indices.len());
+    for index in indices {
+        picked.push(*terms.get(*index as usize)?);
+    }
+    Some(picked)
+}

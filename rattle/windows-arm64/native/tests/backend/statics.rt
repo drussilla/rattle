@@ -1,0 +1,54 @@
+//! Data in the file: constants, statics that point into each other, and thread locals.
+#![dialect(Rust)]
+
+use std::cell::Cell;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+struct Node { value: u32, next: Option<&'static Node>, name: &'static str }
+
+static LAST: Node = Node { value: 1000, next: None, name: "last" };
+static MIDDLE: Node = Node { value: 200, next: Some(&LAST), name: "middle" };
+static NODES: [Node; 2] = [
+    Node { value: 3, next: Some(&MIDDLE), name: "first" },
+    Node { value: 40, next: Some(&NODES[0]), name: "zeroth" },
+];
+static PRIMES: [u16; 6] = [2, 3, 5, 7, 11, 13];
+static INNER: &u16 = &PRIMES[4];
+static TEXTS: [&str; 3] = ["one", "zwei", "drie"];
+static ZEROS: [u8; 100000] = [0; 100000];
+static COUNT: AtomicU32 = AtomicU32::new(17);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+const SQUARES: [u32; 8] = [0, 1, 4, 9, 16, 25, 36, 49];
+
+thread_local! {
+    static BYTE: Cell<u8> = Cell::new(3);
+    static OWN: Cell<u64> = Cell::new(5);
+}
+
+fn count_up(by: u64) -> u64 {
+    for i in 0..10 {
+        OWN.with(|it| it.set(it.get() + by * i));
+        BYTE.with(|it| it.set(it.get() + 1));
+    }
+    OWN.with(|it| it.get()) * 1000 + BYTE.with(|it| it.get()) as u64
+}
+
+fn main() {
+    let (mut it, mut sum) = (&NODES[black_box(1)], 0);
+    loop {
+        println!("{} {}", it.name, it.value);
+        sum += it.value;
+        match it.next { Some(next) => it = next, None => break }
+    }
+    println!("sum {}, inner {}, prime {}", sum, INNER, PRIMES[black_box(5)]);
+    println!("{} {} {}", TEXTS[black_box(2)], TEXTS[black_box(1)], SQUARES[black_box(7)]);
+    println!("zero {}", ZEROS[black_box(99999)]);
+    COUNT.fetch_add(5, Ordering::SeqCst);
+    println!("count {}", COUNT.load(Ordering::SeqCst));
+
+    println!("own {}", count_up(1));
+    let other = std::thread::spawn(|| { TOTAL.fetch_add(count_up(100), Ordering::SeqCst); });
+    other.join().unwrap();
+    println!("other {}, own {}", TOTAL.load(Ordering::SeqCst), count_up(1));
+}

@@ -4,7 +4,9 @@
 param(
     [Parameter(Mandatory)][string]$Compiler,
     # Names from native/tests/backend, without .rt.
-    [string[]]$Only
+    [string[]]$Only,
+    # A rattle-arm64 to test. Without it, one is built.
+    [string]$BackEnd
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -74,7 +76,43 @@ function Test-Executable {
     "an executable of $($bytes.Length) bytes runs"
 }
 
+# A program from rattle-arm64 prints what the same one from rustc does.
+function Test-Program([string]$Name) {
+    $folder = [IO.Directory]::CreateDirectory("$root/source").FullName
+    $source = [IO.File]::ReadAllText("$tests/$Name.rt")
+    if ($Name -ceq 'large') {
+        $arms = 0..2999 | ForEach-Object { "$_ => a.wrapping_mul($(7 * $_ + 1)) ^ b," } | Join-String -Separator "`n"
+        $source = $source.Replace('4000 => a, // ARMS', $arms)
+    }
+    [IO.File]::WriteAllText("$folder/$Name.rt", $source)
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$folder/$Name.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) -Directory "$root/$Name" 6>"$root/$Name.log"
+    $said = ((& $built.Executable 2>"$root/$Name.err") -join "`n") + "`n"
+    if ($LASTEXITCODE -ne 0) { throw "It returned ${LASTEXITCODE}: $([IO.File]::ReadAllText("$root/$Name.err"))" }
+    $wanted = [IO.File]::ReadAllText("$tests/$Name.txt").Replace("`r", '')
+    if ($said -cne $wanted) {
+        $lines, $right = ($said -split "`n"), ($wanted -split "`n")
+        $wrong = for ($at = 0; $at -lt $right.Count; $at++) { if ($lines[$at] -cne $right[$at]) { "$($lines[$at]), but should be $($right[$at])" } }
+        throw "$(@($wrong).Count) lines differ:`n$($wrong | Select-Object -First 20 | Join-String -Separator "`n")"
+    }
+    "$((Get-Item $built.Executable).Length) bytes print the right $(($wanted -split "`n").Count - 1) lines"
+}
+
+# rattle-arm64 itself, built by -BackEnd or by mir-native if that wasn't given.
+function Get-BackEnd {
+    if ($BackEnd) { return (Resolve-Path -LiteralPath $BackEnd).Path }
+    $program = "$PSScriptRoot/build/native/rattle-arm64/rattle_arm64.exe"
+    $sources = Get-ChildItem "$PSScriptRoot/native" -Recurse -File -Include '*.rt','*.ps1' | Where-Object FullName -notmatch 'tests'
+    $newest = ($sources | Measure-Object LastWriteTimeUtc -Maximum).Maximum
+    if (!(Test-Path $program) -or (Get-Item $program).LastWriteTimeUtc -lt $newest) {
+        [void](& "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/rattle-arm64.rt" -Compiler $Compiler -Crate $backendCrates `
+            -Directory (Split-Path $program) 6>"$root/rattle-arm64.log")
+    }
+    $program
+}
+$backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding'
+
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable } }
+foreach ($name in 'hello','integers','memory','pressure','large','statics') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)
 $failed = 0

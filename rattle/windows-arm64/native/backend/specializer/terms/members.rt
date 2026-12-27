@@ -1,0 +1,25 @@
+//! Terms for `session/closed.rt`.
+
+use crate::table::NONE;
+use crate::terms::{Kind, TermId, Terms, intern, make, recipes};
+
+/// `None` if an argument has no value.
+#[never_panics]
+pub(crate) fn applied(terms: &mut Terms<'_>, kind: Kind, payload: u32, arguments: &[TermId]) -> Option<TermId> {
+    if arguments.contains(&NONE) {
+        return None;
+    }
+    let start = terms.pending.len();
+    make::push_all(&mut terms.pending, arguments);
+    Some(intern::intern(terms, kind, payload, start))
+}
+
+/// How many parts and methods a witness has. `None` for any other term, and for one that lacks arguments.
+#[never_panics]
+pub(crate) fn counts(terms: &mut Terms<'_>, witness: TermId) -> Option<(u32, u32)> {
+    if terms.known(witness).kind != Kind::Impl {
+        return None;
+    }
+    let recipe = recipes::recipe(terms, witness)?;
+    Some((recipe.first.len, recipe.second.len))
+}

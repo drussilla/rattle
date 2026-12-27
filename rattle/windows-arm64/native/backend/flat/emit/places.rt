@@ -1,0 +1,130 @@
+//! Where values are, and the moves of one value. None of them changes the flags.
+
+use crate::builder::Builder;
+use crate::emit::{Emitter, FIRST, Place, SECOND};
+use crate::encode::memory::{self, Address, at};
+use crate::encode::{Encoder, ZERO, floats, words};
+use crate::sweep::{Life, NO_REGISTER};
+use flat_ir::*;
+
+/// The functions that are too large to inline take this, so that no call copies the operation.
+#[inline(always)]
+pub fn lend(b: &Builder, position: u32) -> &Op {
+    &b.ops.as_slice()[position as usize]
+}
+
+#[inline(always)]
+pub fn life(e: &Emitter<'_>, index: u32) -> Life {
+    e.s.lives.item(index)
+}
+
+/// The register and the slot of a life, if it has them.
+#[inline(always)]
+pub fn home(e: &Emitter<'_>, index: u32) -> (u8, u32) {
+    let mut own = life(e, index);
+    if own.shared != 0 {
+        own = life(e, own.shared);
+    }
+    (own.register, own.slot)
+}
+
+#[inline(always)]
+pub fn place(e: &Emitter<'_>, value: Value) -> Place {
+    let op = e.b.op(value);
+    if op.kind == Kind::Constant {
+        return Place::Constant(op.c as u64 + 0x1_0000_0000 * op.d as u64);
+    } else if op.kind == Kind::Frame {
+        return Place::Frame(e.a.offsets.item(op.c).wrapping_add(op.d));
+    }
+    let (register, slot) = home(e, value);
+    if register == NO_REGISTER { Place::Slot(slot) } else { Place::Register(register) }
+}
+
+#[inline(always)]
+pub fn is_in(place: Place, register: u8) -> bool {
+    matches!(place, Place::Register(own) if own == register)
+}
+
+/// A float moves with all of its sixteen bytes. That may take `x17` if it comes from the frame.
+pub fn fetch(out: &mut Encoder, to: u8, from: Place) {
+    match from {
+        Place::Register(own) if own == to => {}
+        Place::Register(own) if to >= XMM0 => floats::mov(out, to, own),
+        Place::Register(own) => words::mov(out, 8, to, own),
+        Place::Slot(slot) if to >= XMM0 => {
+            let from = memory::reach(out, at(RSP, slot), 16, SECOND);
+            memory::load_float(out, 16, to, from);
+        }
+        Place::Slot(slot) => {
+            let from = memory::reach(out, at(RSP, slot), 8, to);
+            memory::load(out, 8, to, from, false);
+        }
+        // `ANY` is the one constant that a float can be.
+        _ if to >= XMM0 => {}
+        Place::Frame(offset) => memory::point(out, to, at(RSP, offset)),
+        Place::Constant(word) => words::constant(out, to, word),
+    }
+}
+
+/// For an instruction that reads register 31 as zero.
+#[inline(always)]
+pub fn in_register(out: &mut Encoder, from: Place, scratch: u8) -> u8 {
+    match from {
+        Place::Constant(0) if scratch < XMM0 => ZERO,
+        _ => in_own(out, from, scratch),
+    }
+}
+
+/// For one that reads register 31 as `sp`.
+#[inline(always)]
+pub fn in_own(out: &mut Encoder, from: Place, scratch: u8) -> u8 {
+    if let Place::Register(own) = from {
+        return own;
+    }
+    fetch(out, scratch, from);
+    scratch
+}
+
+/// Puts a whole register in the frame.
+pub fn put(out: &mut Encoder, slot: u32, from: u8) {
+    let scratch = if from == FIRST { SECOND } else { FIRST };
+    if from >= XMM0 {
+        let to = memory::reach(out, at(RSP, slot), 16, scratch);
+        memory::store_float(out, 16, from, to);
+    } else {
+        let to = memory::reach(out, at(RSP, slot), 8, scratch);
+        memory::store(out, 8, from, to);
+    }
+}
+
+/// `own` is the slot that already has the value.
+pub fn assign(out: &mut Encoder, home: (u8, u32), from: Place, own: u32, scratch: u8) {
+    let (register, slot) = home;
+    if register != NO_REGISTER {
+        fetch(out, register, from);
+    }
+    if slot != NONE && slot != own {
+        let from = if register == NO_REGISTER { in_register(out, from, scratch) } else { register };
+        put(out, slot, from);
+    }
+}
+
+/// The address of so many bytes, as an instruction for them can name it. It may take both scratch registers.
+pub fn address(out: &mut Encoder, op: Op, base: Place, index: Place, width: u8) -> Address {
+    let from = whole_address(out, op, base, index);
+    memory::reach(out, from, width, FIRST)
+}
+
+/// The same, however far it is.
+#[inline(always)]
+pub fn whole_address(out: &mut Encoder, op: Op, base: Place, index: Place) -> Address {
+    let from = match base {
+        Place::Frame(offset) => at(RSP, offset.wrapping_add(op.d)),
+        _ => at(in_own(out, base, FIRST), op.d),
+    };
+    if op.b == ANY {
+        return from;
+    }
+    let index = in_register(out, index, if from.base == FIRST { SECOND } else { FIRST });
+    Address { index, scale: op.x, ..from }
+}
