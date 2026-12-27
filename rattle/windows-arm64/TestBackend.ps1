@@ -121,8 +121,10 @@ function Test-Refused {
     try { $built = Build-Program 'refused' } catch { $built = $null }
     if ($built) { throw 'It was built.' }
     $said = [IO.File]::ReadAllText("$root/refused.log")
-    foreach ($name in 'up','eat') {
-        if ($said -cnotmatch "error: refused::$name[^ ]*: it upcasts a ``dyn``, or moves out of one") { throw "It says nothing of ${name}:`n$said" }
+    $upcast = 'it upcasts a `dyn`, or moves out of one'
+    $reasons = @{ up=$upcast; eat=$upcast; wide='it has no code for one of its operations on vectors' }
+    foreach ($name in $reasons.Keys) {
+        if ($said -cnotmatch "error: refused::$name[^ ]*: $($reasons[$name])") { throw "It says nothing of ${name}:`n$said" }
     }
     if (Test-Path "$root/refused/refused.exe") { throw 'It left an executable.' }
     'each unsupported function is named'
@@ -157,7 +159,7 @@ $backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding
 
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
     refused = { Test-Refused }; aborts = { Test-Aborts } }
-foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads') { $all[$name] = { Test-Program $name } }
+foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads','vectors') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)
 $failed = 0
