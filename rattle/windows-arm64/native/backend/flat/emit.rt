@@ -5,13 +5,13 @@
 
 mod accesses;
 mod choosing;
-mod floats;
+pub mod floats;
 pub mod frame;
 mod moves;
-mod places;
+pub mod places;
 mod tables;
 mod turns;
-mod vectors;
+pub mod vectors;
 mod words;
 
 use crate::allocate::Allocator;

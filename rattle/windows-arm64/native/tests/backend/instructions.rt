@@ -378,6 +378,8 @@ fn scalars(it: &mut Printer) {
         }
         floats::compare(&mut it.out, width, V + 1, V + 2);
         it.is(&format!("fcmp {f}1, {f}2"));
+        floats::compare_if_ordered(&mut it.out, width, V + 1, V + 2);
+        it.is(&format!("fccmp {f}1, {f}2, #4, vc"));
         floats::multiply_add(&mut it.out, width, V + 1, V + 2, V + 3, V + 4);
         it.is(&format!("fmadd {f}1, {f}2, {f}3, {f}4"));
         floats::from_integer(&mut it.out, width, V + 1, 2);
@@ -409,6 +411,7 @@ fn lanes(it: &mut Printer) {
         (VMUL, "mul", 4),
         (CMEQ, "cmeq", 8),
         (CMGT, "cmgt", 8),
+        (CMHI, "cmhi", 8),
         (SMIN, "smin", 4),
         (SMAX, "smax", 4),
         (UMIN, "umin", 4),
@@ -446,8 +449,10 @@ fn lanes(it: &mut Printer) {
         let letter = &full[full.len() - 1..];
         spread(&mut it.out, width, V + 1, 2);
         it.is(&format!("dup v1.{full}, {r}2"));
-        spread_lane(&mut it.out, width, V + 1, V + 2);
-        it.is(&format!("dup v1.{full}, v2.{letter}[0]"));
+        for lane in [0, top] {
+            spread_lane(&mut it.out, width, V + 1, V + 2, lane);
+            it.is(&format!("dup v1.{full}, v2.{letter}[{lane}]"));
+        }
         set_lane(&mut it.out, width, V + 1, top, V + 2, 0);
         it.is(&format!("mov v1.{letter}[{top}], v2.{letter}[0]"));
         set_lane(&mut it.out, width, V + 1, 0, V + 2, top);
@@ -458,6 +463,8 @@ fn lanes(it: &mut Printer) {
                 it.is(&format!("{name} v1.{full}, v2.{full}, #{count}"));
             }
         }
+        add_shifted(&mut it.out, width, V + 1, V + 2, width * 8 - 1);
+        it.is(&format!("usra v1.{full}, v2.{full}, #{}", width * 8 - 1));
         shift(&mut it.out, SHL, width, V + 1, V + 2, 0);
         it.is(&format!("shl v1.{full}, v2.{full}, #0"));
         if width < 8 {
@@ -496,6 +503,8 @@ fn lanes(it: &mut Printer) {
     it.is("movi v31.2d, #0");
     skip(&mut it.out, V + 1, V + 2, V + 3, 15);
     it.is("ext v1.16b, v2.16b, v3.16b, #15");
+    get_byte(&mut it.out, 1, V + 2, 13);
+    it.is("umov w1, v2.b[13]");
     for lane in 0..2 {
         get_half(&mut it.out, 1, V + 2, lane);
         it.is(&format!("mov x1, v2.d[{lane}]"));
@@ -518,6 +527,7 @@ fn lanes(it: &mut Printer) {
         }
         for (code, name) in [
             (VFSQRT, "fsqrt"),
+            (VFNEG, "fneg"),
             (VFRINTM, "frintm"),
             (VFRINTP, "frintp"),
             (VFRINTZ, "frintz"),
@@ -536,6 +546,19 @@ fn lanes(it: &mut Printer) {
 
 fn leaving(it: &mut Printer) {
     use object::{Runtime, Symbol};
+    // Room on the stack, whose pages have to be touched in turn.
+    let page = "sub sp, sp, #1, lsl #12; str xzr, [sp]";
+    for (size, text) in [
+        (16, String::from("sub sp, sp, #16")),
+        (1024, String::from("sub sp, sp, #1024")),
+        (4080, String::from("sub sp, sp, #4080; str xzr, [sp]")),
+        (4096, String::from(page)),
+        (12304, format!("{page}; {page}; {page}; sub sp, sp, #16")),
+        (16384, format!("mov w16, #4; {page}; sub x16, x16, #1; cbnz x16, #-12")),
+    ] {
+        control::make_room(&mut it.out, size);
+        it.is(&text);
+    }
     let symbol = Symbol::Runtime(Runtime::Panic);
     control::ret(&mut it.out);
     it.is("ret");
@@ -562,7 +585,16 @@ fn leaving(it: &mut Printer) {
 
 /// A function of so many instructions, which go forward and back over all of it.
 fn jumps(it: &mut Printer) {
-    use encoder::encode::{ALWAYS, ENTRY, EQ, LT};
+    use encoder::encode::{ALWAYS, ENTRY, EQ, LT, VC};
+    // Those within an operation have no labels.
+    let first = control::leap(&mut it.out, VC);
+    let second = control::leap_if_zero(&mut it.out, 17);
+    words::mov(&mut it.out, 8, 1, 2);
+    control::land(&mut it.out, second);
+    control::ret(&mut it.out);
+    control::land(&mut it.out, first);
+    control::ret(&mut it.out);
+    it.is("b.vc #16; cbz w17, #8; mov x1, x2; ret; ret");
     it.out.jump(LT, 0);
     words::mov(&mut it.out, 8, 1, 2);
     it.out.jump_if_zero(true, 4, 7, 1);

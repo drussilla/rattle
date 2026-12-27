@@ -62,6 +62,12 @@ pub fn compare(out: &mut Encoder, width: u8, left: u8, right: u8) {
     out.three(0x1E20_2000 | double(width), 0, left, right);
 }
 
+/// Compares only if the comparison before had no NaN. If it had, `EQ` holds.
+#[inline(always)]
+pub fn compare_if_ordered(out: &mut Encoder, width: u8, left: u8, right: u8) {
+    out.three(0x1E20_0400 | double(width) | (super::VC as u32) << 12 | 4, 0, left, right);
+}
+
 /// The first if the condition holds, or the second.
 #[inline(always)]
 pub fn select(out: &mut Encoder, condition: u8, width: u8, to: u8, first: u8, second: u8) {

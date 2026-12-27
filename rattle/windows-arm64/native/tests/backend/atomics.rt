@@ -1,0 +1,48 @@
+//! Each operation on an atomic, of each width and with each order.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+use std::sync::atomic::*;
+
+macro_rules! each {
+    ($($a:ident $t:ty;)*) => { $( {
+        let it = $a::new(black_box(5));
+        let far = black_box(<$t>::MAX);
+        let mut said = Vec::new();
+        for order in [Relaxed, Release, SeqCst] { it.store(it.load(Relaxed).wrapping_add(1), order); }
+        for order in [Relaxed, Acquire, SeqCst] { said.push(it.load(order)); }
+        for order in [Relaxed, Acquire, Release, AcqRel, SeqCst] {
+            said.push(it.swap(black_box(9), order));
+            said.push(it.fetch_add(far, order));
+            said.push(it.fetch_sub(black_box(3), order));
+            said.push(it.fetch_and(black_box(0x6D), order));
+            said.push(it.fetch_or(black_box(0x12), order));
+            said.push(it.fetch_xor(far, order));
+            said.push(it.fetch_nand(black_box(0x33), order));
+            said.push(it.fetch_max(black_box(40), order));
+            said.push(it.fetch_min(black_box(41), order));
+        }
+        let now = it.load(SeqCst);
+        println!("{:?} {:?}", it.compare_exchange(now, far, AcqRel, Acquire), it.compare_exchange(now, 1, SeqCst, Relaxed));
+        while it.compare_exchange_weak(far, 3, Relaxed, Relaxed).is_err() {}
+        println!("{:?}", it.fetch_update(SeqCst, SeqCst, |old| if old == 3 { Some(old.wrapping_mul(20)) } else { None }));
+        println!("{} {:?} {:?}", stringify!($a), said, it.into_inner());
+    } )* };
+}
+
+fn main() {
+    each! {
+        AtomicU8 u8; AtomicI8 i8; AtomicU16 u16; AtomicI16 i16; AtomicU32 u32; AtomicI32 i32;
+        AtomicU64 u64; AtomicI64 i64; AtomicUsize usize; AtomicIsize isize;
+    }
+    let flag = AtomicBool::new(black_box(false));
+    println!("{} {} {} {:?}", flag.swap(true, AcqRel), flag.fetch_and(false, SeqCst), flag.fetch_or(true, Relaxed), flag);
+    println!("{:?}", flag.compare_exchange(true, false, SeqCst, SeqCst));
+    let (mut a, mut b) = (1u32, 2u32);
+    let pointer = AtomicPtr::new(&mut a as *mut u32);
+    let old = pointer.swap(&mut b, SeqCst);
+    println!("{} {}", unsafe { *old }, unsafe { *pointer.load(Acquire) });
+    fence(SeqCst);
+    compiler_fence(SeqCst);
+}

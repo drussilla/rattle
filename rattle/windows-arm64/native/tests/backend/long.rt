@@ -1,0 +1,81 @@
+//! Integers of 128 bits at their edges. Each operation has a checksum of what it gives for all pairs.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+const EDGES: [u128; 14] = [
+    0, 1, 2, 7, 0xFFFF_FFFF_FFFF_FFFF, 0x1_0000_0000_0000_0000, 0x1_0000_0000_0000_0001, 0x8000_0000_0000_0000,
+    u128::MAX, u128::MAX - 1, 1 << 127, (1 << 127) - 1, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210,
+    0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000,
+];
+
+struct Sum(u64);
+
+impl Sum {
+    fn add(&mut self, it: u128) {
+        for word in [it as u64, (it >> 64) as u64] {
+            self.0 = (self.0 ^ word).wrapping_mul(0x100_0000_01B3).rotate_left(23);
+        }
+    }
+}
+
+macro_rules! pairs {
+    ($($name:literal $t:ty, |$a:ident, $b:ident| $it:expr;)*) => { $( {
+        #[inline(never)]
+        fn one($a: $t, $b: $t) -> u128 { ({ $it }) as u128 }
+        let mut sum = Sum(1);
+        for a in EDGES { for b in EDGES { sum.add(one(black_box(a as $t), black_box(b as $t))); } }
+        println!("{} {:016x}", $name, sum.0);
+    } )* };
+}
+
+fn told<T>(it: Option<T>, f: impl Fn(T) -> u128) -> u128 { match it { Some(it) => f(it) ^ 1, None => 99 } }
+
+fn main() {
+    pairs! {
+        "add" u128, |a, b| a.wrapping_add(b);
+        "sub" u128, |a, b| a.wrapping_sub(b);
+        "mul" u128, |a, b| a.wrapping_mul(b);
+        "div" u128, |a, b| if b == 0 { 5 } else { a / b };
+        "rem" u128, |a, b| if b == 0 { 5 } else { a % b };
+        "signed div" i128, |a, b| if b == 0 { 5 } else { a.wrapping_div(b) };
+        "signed rem" i128, |a, b| if b == 0 { 5 } else { a.wrapping_rem(b) };
+        "checked add" u128, |a, b| told(a.checked_add(b), |it| it);
+        "checked sub" u128, |a, b| told(a.checked_sub(b), |it| it);
+        "checked mul" u128, |a, b| told(a.checked_mul(b), |it| it);
+        "signed checked add" i128, |a, b| told(a.checked_add(b), |it| it as u128);
+        "signed checked sub" i128, |a, b| told(a.checked_sub(b), |it| it as u128);
+        "signed checked mul" i128, |a, b| told(a.checked_mul(b), |it| it as u128);
+        "saturating add" u128, |a, b| a.saturating_add(b);
+        "saturating sub" u128, |a, b| a.saturating_sub(b);
+        "signed saturating add" i128, |a, b| a.saturating_add(b);
+        "signed saturating sub" i128, |a, b| a.saturating_sub(b);
+        "shl" u128, |a, b| a.wrapping_shl(b as u32);
+        "shr" u128, |a, b| a.wrapping_shr(b as u32);
+        "sar" i128, |a, b| a.wrapping_shr(b as u32);
+        "rotate left" u128, |a, b| a.rotate_left(b as u32 % 128);
+        "rotate right" u128, |a, b| a.rotate_right(b as u32 % 128);
+        "and" u128, |a, b| a & b;
+        "or" u128, |a, b| a | b;
+        "xor" u128, |a, b| a ^ b;
+        "less" u128, |a, b| (a < b) as u8 + (a <= b) as u8 * 2 + (a == b) as u8 * 4 + (a > b) as u8 * 8;
+        "signed less" i128, |a, b| (a < b) as u8 + (a <= b) as u8 * 2 + (a != b) as u8 * 4 + (a >= b) as u8 * 8;
+        "min" u128, |a, b| a.min(b);
+        "max" i128, |a, b| a.max(b);
+        "abs" i128, |a, b| a.wrapping_abs() ^ b.wrapping_neg();
+        "not" u128, |a, b| !a ^ b;
+        "bits" u128, |a, _b| a.count_ones() + a.leading_zeros() * 1000 + a.trailing_zeros() * 1000000;
+        "swapped" u128, |a, b| a.swap_bytes() ^ b.reverse_bits();
+        "to f64" u128, |a, _b| (a as f64).to_bits();
+        "to f32" u128, |a, _b| (a as f32).to_bits();
+        "signed to f64" i128, |a, _b| (a as f64).to_bits();
+        "signed to f32" i128, |a, _b| (a as f32).to_bits();
+        "narrow" i128, |a, b| (a as i64 as i128) ^ (b as u32 as i128) ^ (a as i8 as i128);
+        "match" u128, |a, _b| match a { 0 => 3, 7 => 4, 0x1_0000_0000_0000_0000 => 5, u128::MAX => 6, _ => 7 };
+    }
+    for it in [0.0f64, -1.5, 1e19, 3.7e38, -1e38, 1e39, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 18446744073709551616.0] {
+        let it = black_box(it);
+        println!("{} {} {} {}", it as u128, it as i128, it as f32 as u128, it as f32 as i128);
+    }
+    println!("{} {:x} {}", black_box(u128::MAX), black_box(i128::MIN), black_box(i128::MIN));
+}

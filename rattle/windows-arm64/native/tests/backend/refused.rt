@@ -1,0 +1,26 @@
+//! A `dyn` that becomes one of its supertrait, which the back end doesn't have.
+#![dialect(Rust)]
+
+trait Low {
+    fn low(&self) -> u32;
+}
+
+trait High: Low {
+    fn high(&self) -> u32;
+}
+
+impl Low for u32 {
+    fn low(&self) -> u32 { *self }
+}
+
+impl High for u32 {
+    fn high(&self) -> u32 { *self + 1 }
+}
+
+#[inline(never)]
+fn up(it: &dyn High) -> &dyn Low { it }
+
+fn main() {
+    let number = 5u32;
+    println!("{} {}", up(&number).low(), number.high());
+}

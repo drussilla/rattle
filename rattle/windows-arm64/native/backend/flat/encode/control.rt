@@ -55,6 +55,30 @@ pub fn jump_to_register(out: &mut Encoder, own: u8) {
     out.two(0xD61F_0000, 0, own);
 }
 
+/// Jumps over some code of the same operation, up to where the result lands. That code has no labels.
+#[inline(always)]
+pub fn leap(out: &mut Encoder, condition: u8) -> usize {
+    let start = out.bytes.len();
+    out.word(0x5400_0000 | condition as u32);
+    start
+}
+
+/// If the register's low four bytes are zero.
+#[inline(always)]
+pub fn leap_if_zero(out: &mut Encoder, register: u8) -> usize {
+    let start = out.bytes.len();
+    out.word(0x3400_0000 | super::reg(register));
+    start
+}
+
+pub fn land(out: &mut Encoder, start: usize) {
+    // The distance in words goes above the instruction's low five bits.
+    let far = (out.bytes.len() - start) as u32 / 4 << 5;
+    out.bytes[start] |= byte(far);
+    out.bytes[start + 1] |= byte(far >> 8);
+    out.bytes[start + 2] |= byte(far >> 16);
+}
+
 /// Jumps as many entries into what follows as `index` says.
 pub fn enter_table(out: &mut Encoder, index: u8, scratch: u8) {
     out.word(0x1000_0060 | super::reg(scratch));

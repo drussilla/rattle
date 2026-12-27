@@ -1,0 +1,479 @@
+//! What each operation gives, a lane at a time. It follows `Operators.antt` of `flat_ir`, and
+//! where the standard for floats leaves a choice, that is x86's.
+
+use flat_ir::*;
+
+pub type Bytes = [u8; 16];
+
+pub const fn from_halves(low: u64, high: u64) -> Bytes {
+    let (low, high) = (low.to_le_bytes(), high.to_le_bytes());
+    [
+        low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7],
+        high[0], high[1], high[2], high[3], high[4], high[5], high[6], high[7],
+    ]
+}
+
+pub const VECTORS: [Bytes; 15] = [
+    from_halves(0, 0),
+    from_halves(u64::MAX, u64::MAX),
+    from_halves(0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908),
+    from_halves(0x8000_7FFF_FF01_80FF, 0x7F80_FF7F_0180_FE02),
+    from_halves(0x8000_0000_7FFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF),
+    // Counts for shifts: of the whole, and then of each lane.
+    from_halves(5, 0x0000_0040_0000_001F),
+    from_halves(0x0000_0021_0000_0020, 0x0000_0001_0000_0003),
+    from_halves(0x0000_0001_0000_0004, 63),
+    // Floats of four bytes, with a quiet NaN and a signaling one.
+    from_halves(0xC020_0000_3FC0_0000, 0x8000_0000_7FC1_2345),
+    from_halves(0x4F32_D05E_7F80_0000, 0xFFA5_4321_CF32_D05E),
+    from_halves(0x3F80_0000_0000_0000, 0xCEFF_FFFF_FF80_0000),
+    // Of eight.
+    from_halves(0x3FF8_0000_0000_0000, 0x7FF8_1234_5678_9ABC),
+    from_halves(0xFFF0_0000_0000_0000, 0x41F0_0000_0010_0000),
+    from_halves(0xFFF4_0000_0000_4321, 0x8000_0000_0000_0000),
+    from_halves(0xC1E0_0000_0010_0000, 0xC004_0000_0000_0000),
+];
+
+/// How many floats `float` has of each width.
+pub const FLOATS: usize = 24;
+
+pub fn float(width: u8, which: usize) -> u64 {
+    const LONG: [u64; FLOATS] = [
+        0,
+        0x8000_0000_0000_0000,
+        0x3FF0_0000_0000_0000,
+        0xBFF8_0000_0000_0000,
+        // The least above zero, and the greatest.
+        1,
+        0x7FEF_FFFF_FFFF_FFFF,
+        0x7FF0_0000_0000_0000,
+        0xFFF0_0000_0000_0000,
+        // A quiet NaN and a signaling one.
+        0x7FF8_1234_5678_9ABC,
+        0xFFF4_0000_0000_4321,
+        // 2^63, and its neighbor below. Then the same below zero, and beyond.
+        0x43E0_0000_0000_0000,
+        0x43DF_FFFF_FFFF_FFFF,
+        0xC3E0_0000_0000_0000,
+        0xC3E0_0000_0000_0001,
+        0x3FE0_0000_0000_0000,
+        0xBFE0_0000_0000_0000,
+        0x3FF8_0000_0000_0000,
+        0x4004_0000_0000_0000,
+        0xC004_0000_0000_0000,
+        0x3FDF_FFFF_FFFF_FFFF,
+        0x4330_0000_0000_0001,
+        0x3FB9_9999_9999_999A,
+        // They are halfway between floats of four bytes, and too small for one.
+        0x3FF0_0000_1000_0000,
+        0x3690_0000_0000_0000,
+    ];
+    const SHORT: [u32; FLOATS] = [
+        0,
+        0x8000_0000,
+        0x3F80_0000,
+        0xBFC0_0000,
+        1,
+        0x7F7F_FFFF,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x7FC1_2345,
+        0xFFA5_4321,
+        0x5F00_0000,
+        0x5EFF_FFFF,
+        0xDF00_0000,
+        0xDF00_0001,
+        0x3F00_0000,
+        0xBF00_0000,
+        0x3FC0_0000,
+        0x4020_0000,
+        0xC020_0000,
+        0x3EFF_FFFF,
+        0x4B00_0001,
+        0x3DCC_CCCD,
+        0x0080_0000,
+        0x3300_0000,
+    ];
+    if width == 8 { LONG[which] } else { SHORT[which] as u64 }
+}
+
+pub fn text(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for at in 0..bytes.len() {
+        if at == 8 {
+            text.push('_');
+        }
+        text.push_str(&format!("{:02x}", bytes[bytes.len() - 1 - at]));
+    }
+    text
+}
+
+fn get(from: &Bytes, width: u8, index: usize) -> u64 {
+    let mut word = 0u64;
+    for at in 0..width as usize {
+        word |= (from[index * width as usize + at] as u64) << (at * 8) as u32;
+    }
+    word
+}
+
+fn put(to: &mut Bytes, width: u8, index: usize, word: u64) {
+    for at in 0..width as usize {
+        to[index * width as usize + at] = (word >> (at * 8) as u32) as u8;
+    }
+}
+
+fn signed(word: u64, width: u8) -> i128 {
+    extended(word, width, true) as i64 as i128
+}
+
+fn clamp(it: i128, least: i128, most: i128) -> u64 {
+    if it < least {
+        least as u64
+    } else if it > most {
+        most as u64
+    } else {
+        it as u64
+    }
+}
+
+/// Each lane of the result from those of both operands.
+fn each(width: u8, a: &Bytes, b: &Bytes, f: impl Fn(u64, u64) -> u64 + Drop) -> Bytes {
+    let mut out = [0; 16];
+    for index in 0..16 / width as usize {
+        put(&mut out, width, index, f(get(a, width, index), get(b, width, index)));
+    }
+    out
+}
+
+fn all_if(it: bool) -> u64 {
+    if it { u64::MAX } else { 0 }
+}
+
+fn shifted(operator: u8, width: u8, lane: u64, count: u64) -> u64 {
+    let bits = width as u64 * 8;
+    match operator {
+        SHL => if count < bits { lane << count as u32 } else { 0 },
+        SHR => if count < bits { lane >> count as u32 } else { 0 },
+        _ => {
+            let count = if count < bits { count } else { bits - 1 };
+            (extended(lane, width, true) as i64 >> count as u32) as u64
+        }
+    }
+}
+
+/// The lanes of both, `width` bytes to half as many.
+fn pack(width: u8, a: &Bytes, b: &Bytes, least: i128, most: i128) -> Bytes {
+    let mut out = [0; 16];
+    let count = 16 / width as usize;
+    for index in 0..count {
+        put(&mut out, width / 2, index, clamp(signed(get(a, width, index), width), least, most));
+        put(&mut out, width / 2, count + index, clamp(signed(get(b, width, index), width), least, most));
+    }
+    out
+}
+
+pub fn lanes(code: u8, width: u8, a: &Bytes, b: &Bytes) -> Bytes {
+    let w = width;
+    let bits = w as u32 * 8;
+    let (least, most) = (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
+    let limit = (1i128 << bits) - 1;
+    let count = get(b, 8, 0);
+    match code {
+        LANE_ADD => each(w, a, b, |x, y| x.wrapping_add(y)),
+        LANE_SUB => each(w, a, b, |x, y| x.wrapping_sub(y)),
+        LANE_MULTIPLY => each(w, a, b, |x, y| x.wrapping_mul(y)),
+        LANE_EQUAL => each(w, a, b, |x, y| all_if(x == y)),
+        LANE_GREATER => each(w, a, b, |x, y| all_if(signed(x, w) > signed(y, w))),
+        LANE_MIN_SIGNED => each(w, a, b, |x, y| if signed(x, w) < signed(y, w) { x } else { y }),
+        LANE_MAX_SIGNED => each(w, a, b, |x, y| if signed(x, w) > signed(y, w) { x } else { y }),
+        LANE_MIN => each(w, a, b, |x, y| if x < y { x } else { y }),
+        LANE_MAX => each(w, a, b, |x, y| if x > y { x } else { y }),
+        LANE_ADD_CLAMPED => each(w, a, b, |x, y| clamp(x as i128 + y as i128, 0, limit)),
+        LANE_SUB_CLAMPED => each(w, a, b, |x, y| clamp(x as i128 - y as i128, 0, limit)),
+        LANE_ADD_CLAMPED_SIGNED => each(w, a, b, |x, y| clamp(signed(x, w) + signed(y, w), least, most)),
+        LANE_SUB_CLAMPED_SIGNED => each(w, a, b, |x, y| clamp(signed(x, w) - signed(y, w), least, most)),
+        LANE_AND => each(w, a, b, |x, y| x & y),
+        LANE_AND_NOT => each(w, a, b, |x, y| !x & y),
+        LANE_OR => each(w, a, b, |x, y| x | y),
+        LANE_XOR => each(w, a, b, |x, y| x ^ y),
+        LANE_PICK => each(1, a, b, |_, y| if y >= 128 { 0 } else { a[y as usize % 16] as u64 }),
+        LANE_UNPACK_LOW | LANE_UNPACK_HIGH => {
+            let mut out = [0; 16];
+            let count = 8 / w as usize;
+            let start = if code == LANE_UNPACK_HIGH { count } else { 0 };
+            for index in 0..count {
+                put(&mut out, w, index * 2, get(a, w, start + index));
+                put(&mut out, w, index * 2 + 1, get(b, w, start + index));
+            }
+            out
+        }
+        LANE_MAGNITUDE => each(w, a, b, |_, y| if signed(y, w) < 0 { y.wrapping_neg() } else { y }),
+        LANE_EXTEND => {
+            let mut out = [0; 16];
+            for index in 0..8 / w as usize {
+                put(&mut out, w * 2, index, extended(get(b, w, index), w, true));
+            }
+            out
+        }
+        LANE_PACK_WORDS_SIGNED => pack(2, a, b, -128, 127),
+        LANE_PACK_DOUBLES_SIGNED => pack(4, a, b, -32768, 32767),
+        LANE_PACK_WORDS => pack(2, a, b, 0, 255),
+        LANE_PACK_DOUBLES => pack(4, a, b, 0, 65535),
+        LANE_MULTIPLY_LONG => each(8, a, b, |x, y| (x & 0xFFFF_FFFF).wrapping_mul(y & 0xFFFF_FFFF)),
+        LANE_MULTIPLY_LONG_SIGNED => each(8, a, b, |x, y| extended(x, 4, true).wrapping_mul(extended(y, 4, true))),
+        LANE_MULTIPLY_HIGH => each(2, a, b, |x, y| x * y >> 16),
+        LANE_MULTIPLY_HIGH_SIGNED => each(2, a, b, |x, y| (signed(x, 2) * signed(y, 2) >> 16u32) as u64),
+        LANE_DISTANCES => {
+            let mut out = [0; 16];
+            for half in 0..2 {
+                let mut sum = 0u64;
+                for at in half * 8..half * 8 + 8 {
+                    sum += if a[at] > b[at] { a[at] - b[at] } else { b[at] - a[at] } as u64;
+                }
+                put(&mut out, 8, half, sum);
+            }
+            out
+        }
+        LANE_ALL_LEFT => each(w, a, b, |x, _| shifted(SHL, w, x, count)),
+        LANE_ALL_RIGHT => each(w, a, b, |x, _| shifted(SHR, w, x, count)),
+        LANE_ALL_RIGHT_SIGNED => each(w, a, b, |x, _| shifted(SAR, w, x, count)),
+        LANE_EACH_LEFT => each(w, a, b, |x, y| shifted(SHL, w, x, y)),
+        LANE_EACH_RIGHT => each(w, a, b, |x, y| shifted(SHR, w, x, y)),
+        LANE_EACH_RIGHT_SIGNED => each(w, a, b, |x, y| shifted(SAR, w, x, y)),
+        LANE_FLOAT_ADD => each(w, a, b, |x, y| binary(0x58, w, x, y)),
+        LANE_FLOAT_SUB => each(w, a, b, |x, y| binary(0x5C, w, x, y)),
+        LANE_FLOAT_MULTIPLY => each(w, a, b, |x, y| binary(0x59, w, x, y)),
+        LANE_FLOAT_DIVIDE => each(w, a, b, |x, y| binary(0x5E, w, x, y)),
+        LANE_FLOAT_MIN => each(w, a, b, |x, y| if is_less(w, x, y) { x } else { y }),
+        LANE_FLOAT_MAX => each(w, a, b, |x, y| if is_less(w, y, x) { x } else { y }),
+        LANE_FLOAT_EQUAL => each(w, a, b, |x, y| all_if(is_equal(w, x, y))),
+        LANE_FLOAT_LESS => each(w, a, b, |x, y| all_if(is_less(w, x, y))),
+        LANE_FLOAT_LESS_OR_EQUAL => each(w, a, b, |x, y| all_if(is_less(w, x, y) || is_equal(w, x, y))),
+        LANE_FLOAT_NOT_EQUAL => each(w, a, b, |x, y| all_if(!is_equal(w, x, y))),
+        LANE_FLOAT_ROOT => each(w, a, b, |_, y| unary(0x51, w, y)),
+        LANE_FLOAT_TO_ZERO => each(w, a, b, |_, y| unary(TO_ZERO, w, y)),
+        LANE_FLOAT_DOWN => each(w, a, b, |_, y| unary(DOWN, w, y)),
+        LANE_FLOAT_UP => each(w, a, b, |_, y| unary(UP, w, y)),
+        LANE_INTS_TO_SINGLES => each(4, a, b, |_, y| (signed(y, 4) as i32 as f32).to_bits() as u64),
+        LANE_SINGLES_TO_INTS => each(4, a, b, |_, y| to_integer(4, y, 4)),
+        LANE_SINGLES_TO_DOUBLES => {
+            let mut out = [0; 16];
+            for index in 0..2 {
+                put(&mut out, 8, index, unary(0x5A, 4, get(b, 4, index)));
+            }
+            out
+        }
+        LANE_DOUBLES_TO_SINGLES => {
+            let mut out = [0; 16];
+            for index in 0..2 {
+                put(&mut out, 4, index, unary(0x5A, 8, get(b, 8, index)));
+            }
+            out
+        }
+        LANE_INTS_TO_DOUBLES => {
+            let mut out = [0; 16];
+            for index in 0..2 {
+                put(&mut out, 8, index, (signed(get(b, 4, index), 4) as i32 as f64).to_bits());
+            }
+            out
+        }
+        LANE_DOUBLES_TO_INTS => {
+            let mut out = [0; 16];
+            for index in 0..2 {
+                put(&mut out, 4, index, to_integer(8, get(b, 8, index), 4));
+            }
+            out
+        }
+        LANE_SPREAD => each(w, a, b, |_, _| get(b, w, 0)),
+        _ => {
+            // The first operand is above the second.
+            let skip = (code - LANE_ALIGN) as usize;
+            let mut out = [0; 16];
+            for at in 0..16 {
+                let from = at + skip;
+                out[at] = if from < 16 { b[from] } else if from < 32 { a[from - 16] } else { 0 };
+            }
+            out
+        }
+    }
+}
+
+/// The other operations.
+pub fn other(op: Op, a: &Bytes, b: &Bytes, c: &Bytes) -> Bytes {
+    let w = op.width;
+    let (x, y, z) = (get(a, 8, 0) & mask(w), get(b, 8, 0) & mask(w), get(c, 8, 0) & mask(w));
+    let word = match op.kind {
+        Kind::LanesBy if op.x == SHUFFLE => return shuffle(a, op.d),
+        Kind::LanesBy => return each(w, a, a, |lane, _| shifted(op.x, w, lane, op.d as u64)),
+        Kind::Broadcast => return each(w, a, a, |_, _| x),
+        Kind::Signs => {
+            let mut signs = 0u64;
+            for index in 0..16 / w as usize {
+                signs |= (get(a, w, index) >> (w as u32 * 8 - 1)) << index as u32;
+            }
+            if op.x == 0 { signs } else { signs ^ 0xFFFF }
+        }
+        Kind::GetLane => get(a, 8, op.x as usize),
+        Kind::SetLane if op.width == WOVEN => return weave(op, a, b),
+        Kind::SetLane => {
+            let mut out = *a;
+            put(&mut out, 8, op.x as usize, get(b, 8, 0));
+            return out;
+        }
+        Kind::FloatMulAdd if op.x == 0 => fused(w, x, y, z),
+        Kind::FloatMulAdd => {
+            let mut out = [0; 16];
+            for index in 0..16 / w as usize {
+                put(&mut out, w, index, fused(w, get(a, w, index), get(b, w, index), get(c, w, index)));
+            }
+            return out;
+        }
+        Kind::Compare | Kind::Branch => test(op.x, w, x, y) as u64,
+        Kind::FloatBinary => binary(op.x, w, x, y),
+        Kind::FloatUnary => unary(op.x, w, x),
+        Kind::FloatToInt => to_integer(w, x, 8),
+        Kind::IntToFloat => {
+            let whole = get(a, 8, 0) as i64;
+            if w == 8 { (whole as f64).to_bits() } else { (whole as f32).to_bits() as u64 }
+        }
+        _ => x,
+    };
+    from_halves(word, 0)
+}
+
+fn shuffle(from: &Bytes, order: u32) -> Bytes {
+    let mut out = [0; 16];
+    for index in 0..4 {
+        put(&mut out, 4, index, get(from, 4, (order >> (index * 2) as u32) as usize % 4));
+    }
+    out
+}
+
+fn weave(op: Op, a: &Bytes, b: &Bytes) -> Bytes {
+    if op.x % 4 == WEAVE_FOURS {
+        return shuffle(a, op.d);
+    }
+    lanes(LANE_UNPACK_LOW + op.x % 4, op.d as u8, a, b)
+}
+
+fn is_nan(width: u8, it: u64) -> bool {
+    if width == 8 { it << 1 > 0xFFE0_0000_0000_0000 } else { it & 0x7FFF_FFFF > 0x7F80_0000 }
+}
+
+/// The first of the operands that is a NaN, made quiet. If the result is one with none of them, it is
+/// the one below zero.
+fn settled(width: u8, result: u64, operands: &[u64]) -> u64 {
+    let quiet = if width == 8 { 1 << 51 } else { 1 << 22 };
+    for it in operands {
+        if is_nan(width, *it) {
+            return *it | quiet;
+        }
+    }
+    if is_nan(width, result) {
+        return if width == 8 { 0xFFF8_0000_0000_0000 } else { 0xFFC0_0000 };
+    }
+    result
+}
+
+fn binary(code: u8, width: u8, x: u64, y: u64) -> u64 {
+    let result = if width == 8 {
+        let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+        match code {
+            0x58 => x + y,
+            0x59 => x * y,
+            0x5C => x - y,
+            _ => x / y,
+        }
+        .to_bits()
+    } else {
+        let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+        match code {
+            0x58 => x + y,
+            0x59 => x * y,
+            0x5C => x - y,
+            _ => x / y,
+        }
+        .to_bits() as u64
+    };
+    settled(width, result, &[x, y])
+}
+
+fn fused(width: u8, x: u64, y: u64, z: u64) -> u64 {
+    let result = if width == 8 {
+        f64::from_bits(x).mul_add(f64::from_bits(y), f64::from_bits(z)).to_bits()
+    } else {
+        f32::from_bits(x as u32).mul_add(f32::from_bits(y as u32), f32::from_bits(z as u32)).to_bits() as u64
+    };
+    settled(width, result, &[x, y, z])
+}
+
+fn unary(code: u8, width: u8, x: u64) -> u64 {
+    if code == 0x5A {
+        return convert(width, x);
+    }
+    let result = if width == 8 {
+        let x = f64::from_bits(x);
+        match code {
+            0x51 => x.sqrt(),
+            TO_EVEN => x.round_ties_even(),
+            DOWN => x.floor(),
+            UP => x.ceil(),
+            _ => x.trunc(),
+        }
+        .to_bits()
+    } else {
+        let x = f32::from_bits(x as u32);
+        match code {
+            0x51 => x.sqrt(),
+            TO_EVEN => x.round_ties_even(),
+            DOWN => x.floor(),
+            UP => x.ceil(),
+            _ => x.trunc(),
+        }
+        .to_bits() as u64
+    };
+    settled(width, result, &[x])
+}
+
+/// To the other width. A NaN keeps its sign and the bits below that fit.
+fn convert(width: u8, x: u64) -> u64 {
+    if width == 8 {
+        if is_nan(8, x) {
+            return x >> 63 << 31 | 0x7FC0_0000 | x >> 29 & 0x3F_FFFF;
+        }
+        (f64::from_bits(x) as f32).to_bits() as u64
+    } else {
+        if is_nan(4, x) {
+            return x >> 31 << 63 | 0x7FF8_0000_0000_0000 | (x & 0x3F_FFFF) << 29;
+        }
+        (f32::from_bits(x as u32) as f64).to_bits()
+    }
+}
+
+/// What is out of range gives the least number.
+fn to_integer(width: u8, x: u64, size: u8) -> u64 {
+    let it = if width == 8 { f64::from_bits(x) } else { f32::from_bits(x as u32) as f64 };
+    let bound = if size == 8 { 9223372036854775808.0f64 } else { 2147483648.0f64 };
+    let least = 1u64 << (size as u32 * 8 - 1);
+    if it < bound && it.trunc() >= -bound { it as i64 as u64 & mask(size) } else { least }
+}
+
+fn is_less(width: u8, x: u64, y: u64) -> bool {
+    if width == 8 { f64::from_bits(x) < f64::from_bits(y) } else { f32::from_bits(x as u32) < f32::from_bits(y as u32) }
+}
+
+fn is_equal(width: u8, x: u64, y: u64) -> bool {
+    if width == 8 { f64::from_bits(x) == f64::from_bits(y) } else { f32::from_bits(x as u32) == f32::from_bits(y as u32) }
+}
+
+/// A NaN sets the flags for below, equal and parity.
+fn test(condition: u8, width: u8, x: u64, y: u64) -> bool {
+    let apart = is_nan(width, x) || is_nan(width, y);
+    let holds = match condition & 14 {
+        BELOW => apart || is_less(width, x, y),
+        EQUAL => apart || is_equal(width, x, y),
+        BELOW_OR_EQUAL => apart || !is_less(width, y, x),
+        _ => apart,
+    };
+    holds != (condition % 2 == 1)
+}

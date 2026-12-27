@@ -1,0 +1,76 @@
+//! Threads that share a counter, a mutex, and data behind a flag.
+#![dialect(Rust)]
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+use std::thread;
+
+const THREADS: u64 = 8;
+const TURNS: u64 = 100_000;
+
+struct Letter {
+    /// Not an atomic, so only the flag's order makes it safe.
+    text: UnsafeCell<[u64; 4]>,
+    turn: AtomicUsize,
+}
+
+unsafe impl Sync for Letter {}
+
+fn main() {
+    let (counter, sum) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new((0u64, 0u64))));
+    let start = Arc::new(Barrier::new(THREADS as usize));
+    let all: Vec<_> = (0..THREADS).map(|own| {
+        let (counter, sum, start) = (counter.clone(), sum.clone(), start.clone());
+        thread::spawn(move || {
+            start.wait();
+            for turn in 0..TURNS {
+                counter.fetch_add(own + 1, Ordering::Relaxed);
+                let mut both = sum.lock().unwrap();
+                both.0 += turn;
+                both.1 = both.1.wrapping_add(both.0 & 1);
+            }
+        })
+    }).collect();
+    for it in all { it.join().unwrap(); }
+    println!("{} {}", counter.load(Ordering::SeqCst), sum.lock().unwrap().0);
+
+    // Two threads that write and read the letter in turns.
+    let letter = Arc::new(Letter { text: UnsafeCell::new([0; 4]), turn: AtomicUsize::new(0) });
+    let other = letter.clone();
+    let reader = thread::spawn(move || {
+        let mut wrong = 0u64;
+        for turn in 0..TURNS {
+            while other.turn.load(Ordering::Acquire) != turn as usize * 2 + 1 { std::hint::spin_loop(); }
+            for word in unsafe { *other.text.get() } { wrong += (word != turn * 7) as u64; }
+            other.turn.store(turn as usize * 2 + 2, Ordering::Release);
+        }
+        wrong
+    });
+    for turn in 0..TURNS {
+        while letter.turn.load(Ordering::Acquire) != turn as usize * 2 { std::hint::spin_loop(); }
+        unsafe { *letter.text.get() = [turn * 7; 4]; }
+        letter.turn.store(turn as usize * 2 + 1, Ordering::Release);
+    }
+    println!("wrong {}", reader.join().unwrap());
+
+    let (sender, receiver) = mpsc::channel();
+    let senders: Vec<_> = (0..THREADS).map(|own| {
+        let sender = sender.clone();
+        thread::spawn(move || for turn in 0..1000 { sender.send(own * 1000 + turn).unwrap(); })
+    }).collect();
+    drop(sender);
+    println!("received {}", receiver.iter().sum::<u64>());
+    for it in senders { it.join().unwrap(); }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let own = gate.clone();
+    let waits = thread::spawn(move || {
+        let mut open = own.0.lock().unwrap();
+        while !*open { open = own.1.wait(open).unwrap(); }
+        5
+    });
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    println!("waited {}", waits.join().unwrap());
+}

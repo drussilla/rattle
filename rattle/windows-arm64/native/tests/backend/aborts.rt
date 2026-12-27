@@ -1,0 +1,27 @@
+//! Ends in the way that its argument says.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+#[inline(never)]
+fn deep(depth: u64) -> u64 {
+    let room = black_box([depth; 100]);
+    if depth == u64::MAX { 0 } else { deep(depth + 1) + room[(depth % 100) as usize] }
+}
+
+fn main() {
+    println!("start");
+    let way = std::env::args().nth(1).unwrap();
+    match way.as_str() {
+        "panic" => panic!("no {}", black_box(3)),
+        "bounds" => println!("{}", [1, 2, 3][black_box(way.len())]),
+        "overflow" => println!("{}", black_box(i32::MAX) + way.len() as i32),
+        "stack" => println!("{}", deep(0)),
+        "heap" => {
+            let mut all: Vec<Vec<u64>> = Vec::new();
+            loop { all.push(Vec::with_capacity(1 << 40)); }
+        }
+        "exit" => std::process::exit(7),
+        _ => println!("nothing"),
+    }
+}

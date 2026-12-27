@@ -1,0 +1,148 @@
+//! Arguments and results of each size and kind, by each way to call.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+/// Something with a checksum, made from a number.
+trait Value: Copy {
+    fn make(from: u64) -> Self;
+    fn sum(self) -> u64;
+}
+
+macro_rules! words {
+    ($($t:ty)*) => { $(
+        impl Value for $t {
+            fn make(from: u64) -> $t { from.wrapping_mul(0x9E37_79B9_7F4A_7C15) as $t }
+            fn sum(self) -> u64 { self as u64 }
+        }
+    )* };
+}
+words!(u8 i8 u16 i16 u32 i32 u64 i64 u128 i128);
+
+impl Value for f32 {
+    fn make(from: u64) -> f32 { from as f32 + 0.5 }
+    fn sum(self) -> u64 { self.to_bits() as u64 }
+}
+impl Value for f64 {
+    fn make(from: u64) -> f64 { from as f64 + 0.25 }
+    fn sum(self) -> u64 { self.to_bits() }
+}
+impl Value for () {
+    fn make(_: u64) {}
+    fn sum(self) -> u64 { 3 }
+}
+impl Value for bool {
+    fn make(from: u64) -> bool { from % 3 == 0 }
+    fn sum(self) -> u64 { self as u64 }
+}
+
+#[derive(Clone, Copy)]
+struct Bytes<const N: usize>([u8; N]);
+
+impl<const N: usize> Value for Bytes<N> {
+    fn make(from: u64) -> Self {
+        let mut all = [0; N];
+        for i in 0..N { all[i] = from.wrapping_mul(i as u64 * 2 + 7) as u8; }
+        Bytes(all)
+    }
+    fn sum(self) -> u64 {
+        let mut sum = 0u64;
+        for it in self.0 { sum = sum.wrapping_mul(31).wrapping_add(it as u64); }
+        sum
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mixed { a: u8, b: f64, c: u32 }
+impl Value for Mixed {
+    fn make(from: u64) -> Mixed { Mixed { a: from as u8, b: f64::make(from), c: u32::make(from) } }
+    fn sum(self) -> u64 { self.a as u64 ^ self.b.to_bits() ^ (self.c as u64) << 7 }
+}
+
+#[derive(Clone, Copy)]
+struct Floats { a: f32, b: f32, c: f32 }
+impl Value for Floats {
+    fn make(from: u64) -> Floats { Floats { a: from as f32, b: 1.5, c: -(from as f32) } }
+    fn sum(self) -> u64 { self.a.to_bits() as u64 ^ (self.b.to_bits() as u64) << 9 ^ (self.c.to_bits() as u64) << 20 }
+}
+
+impl<T: Value> Value for Option<T> {
+    fn make(from: u64) -> Self { if from % 2 == 0 { Some(T::make(from)) } else { None } }
+    fn sum(self) -> u64 { match self { Some(it) => it.sum() ^ 1, None => 77 } }
+}
+
+fn mix(all: &[u64]) -> u64 {
+    let mut sum = 5u64;
+    for it in all { sum = sum.rotate_left(7) ^ it.wrapping_mul(0x100_0000_01B3); }
+    sum
+}
+
+trait Taker<A, B, C> {
+    fn take(&self, a: A, b: B, c: C, d: A) -> u64;
+    fn give(&self, from: u64) -> (A, B);
+}
+
+struct Real(u64);
+
+impl<A: Value, B: Value, C: Value> Taker<A, B, C> for Real {
+    #[inline(never)]
+    fn take(&self, a: A, b: B, c: C, d: A) -> u64 { mix(&[self.0, a.sum(), b.sum(), c.sum(), d.sum()]) }
+    #[inline(never)]
+    fn give(&self, from: u64) -> (A, B) { (A::make(from + self.0), B::make(from)) }
+}
+
+#[inline(never)]
+fn four<A: Value, B: Value, C: Value>(a: A, b: B, c: C, d: A) -> u64 { mix(&[a.sum(), b.sum(), c.sum(), d.sum()]) }
+
+#[inline(never)]
+fn twelve<A: Value, B: Value, C: Value>(a: A, b: B, c: C, d: A, e: B, f: C, g: A, h: B, i: C, j: A, k: B, l: C) -> C {
+    C::make(mix(&[a.sum(), b.sum(), c.sum(), d.sum(), e.sum(), f.sum(), g.sum(), h.sum(), i.sum(), j.sum(), k.sum(), l.sum()]))
+}
+
+#[inline(never)]
+fn give<A: Value>(from: u64) -> A { A::make(from) }
+
+#[inline(never)]
+fn all<A: Value, B: Value, C: Value>(name: &str) {
+    let n = black_box(11u64);
+    let (a, b, c, d) = (A::make(n), B::make(n + 1), C::make(n + 2), A::make(n + 3));
+    let direct = four(a, b, c, d);
+    let pointer: fn(A, B, C, A) -> u64 = black_box(four::<A, B, C>);
+    let object: &dyn Taker<A, B, C> = black_box(&Real(6));
+    let long: fn(A, B, C, A, B, C, A, B, C, A, B, C) -> C = black_box(twelve::<A, B, C>);
+    let given: fn(u64) -> C = black_box(give::<C>);
+    let (x, y) = object.give(n);
+    println!(
+        "{name} {direct:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+        pointer(a, b, c, d),
+        object.take(a, b, c, d),
+        twelve(a, b, c, d, b, c, a, b, c, d, b, c).sum(),
+        long(d, b, c, a, b, c, d, b, c, a, b, c).sum(),
+        given(n).sum(),
+        mix(&[x.sum(), y.sum()]),
+    );
+}
+
+#[inline(never)]
+fn none() -> u64 { black_box(19) }
+
+fn main() {
+    println!("none {} {}", none(), black_box(none as fn() -> u64)());
+    all::<u8, u16, u32>("small");
+    all::<i8, i16, i32>("signed");
+    all::<u64, i64, bool>("words");
+    all::<u128, i128, u8>("long");
+    all::<u8, i128, u128>("long later");
+    all::<f32, f64, f32>("floats");
+    all::<f64, u32, f64>("floats and words");
+    all::<(), u64, ()>("nothing");
+    all::<Bytes<1>, Bytes<8>, Bytes<9>>("1 8 9");
+    all::<Bytes<16>, Bytes<17>, Bytes<3>>("16 17 3");
+    all::<Bytes<56>, Bytes<57>, Bytes<32>>("56 57 32");
+    all::<Bytes<200>, u8, Bytes<200>>("200");
+    all::<Mixed, Floats, Mixed>("mixed");
+    all::<Option<u64>, Option<f64>, Option<Bytes<9>>>("options");
+    all::<Option<u128>, Option<Mixed>, Option<bool>>("more options");
+    all::<Floats, Bytes<48>, f64>("floats and bytes");
+    all::<Bytes<7>, f32, Bytes<24>>("odd");
+}

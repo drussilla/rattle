@@ -126,7 +126,10 @@ function Edit-Flat([string]$Flat) {
     compare(e.out, e.b, op, first, second);
     e.out.jump(condition, label);
 '@ '    branch(e, op, condition, label);'
+    # A test calls the emitter for one operation at a time.
+    foreach ($name in 'emit','encode') { Edit-Text "$Flat/lib.rt" "`nmod ${name};`n" "`npub mod ${name};`n" }
     # The emitter says if it has no code for something.
+    Edit-Text "$Flat/reached.rt" "`"its code is too large`"" "`"it has an operation that this back end lacks, or its code is too large`""
     Edit-Text "$Flat/lib.rt" "            oldest: 0,`n" "            oldest: 0,`n            is_lacking: false,`n"
     Edit-Text "$Flat/lib.rt" "        let written = emitter.out.finish();`n" @'
         let written = if emitter.is_lacking { None } else { emitter.out.finish() };

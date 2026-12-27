@@ -76,6 +76,20 @@ function Test-Executable {
     "an executable of $($bytes.Length) bytes runs"
 }
 
+# Each operation on floats and vectors gives what a model says. The program makes an executable that
+# runs them, and then looks at what that printed.
+function Test-Operations {
+    $program = Build-Test 'operations' 'windows/flat','windows/image',"${codegen}/quick/ir:flat_ir",'compiler/backend/object'
+    $made, $results = "$root/operations-made.exe", "$root/operations.bin"
+    & $program make $made 2>"$root/operations.err"
+    if ($LASTEXITCODE -ne 0) { throw "operations returned ${LASTEXITCODE}: $([IO.File]::ReadAllText("$root/operations.err"))" }
+    & $made > $results
+    if ($LASTEXITCODE -ne 0) { throw "What it made returned $LASTEXITCODE." }
+    $said = @(& $program check $results 2>"$root/operations.err")
+    if ($LASTEXITCODE -ne 0) { throw "$($said -join "`n")`n$([IO.File]::ReadAllText("$root/operations.err"))" }
+    $said -join "`n"
+}
+
 # A program from rattle-arm64 prints what the same one from rustc does.
 function Test-Program([string]$Name) {
     $folder = [IO.Directory]::CreateDirectory("$root/source").FullName
@@ -111,8 +125,8 @@ function Get-BackEnd {
 }
 $backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding'
 
-$all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable } }
-foreach ($name in 'hello','integers','memory','pressure','large','statics') { $all[$name] = { Test-Program $name } }
+$all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations } }
+foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)
 $failed = 0

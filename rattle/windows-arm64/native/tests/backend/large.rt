@@ -34,7 +34,23 @@ macro_rules! frame {
 
 frame!(five, 5120);
 frame!(forty, 40960);
-frame!(most, 1572864);
+
+/// A frame of 1.5 MiB. One variable can have 1 MiB at most.
+#[inline(never)]
+fn most(depth: u32, seed: u8) -> u64 {
+    let mut low = [seed; 786432];
+    let mut high = [seed.wrapping_add(5); 786432];
+    let step = black_box(12288usize);
+    for i in 0..64usize {
+        low[i * step] = low[i * step].wrapping_add(i as u8);
+        high[i * step + 1] = high[i * step + 1].wrapping_mul(i as u8);
+    }
+    let mut sum = if depth == 0 { 1 } else { most(depth - 1, seed.wrapping_mul(3)) };
+    for i in 0..64usize {
+        sum = sum.wrapping_mul(31).wrapping_add(low[i * step] as u64 ^ (high[i * step + 1] as u64) << 9);
+    }
+    sum
+}
 
 fn main() {
     let mut sum = 0u64;

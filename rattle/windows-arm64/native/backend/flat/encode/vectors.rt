@@ -10,6 +10,8 @@ pub const VSUB: u32 = 0x6E20_8400;
 pub const VMUL: u32 = 0x4E20_9C00;
 pub const CMEQ: u32 = 0x6E20_8C00;
 pub const CMGT: u32 = 0x4E20_3400;
+/// Without signs.
+pub const CMHI: u32 = 0x6E20_3400;
 pub const SMIN: u32 = 0x4E20_6C00;
 pub const SMAX: u32 = 0x4E20_6400;
 pub const UMIN: u32 = 0x6E20_6C00;
@@ -77,6 +79,7 @@ pub const SQXTUN2: u32 = 0x6E21_2800;
 
 // On one vector of floats.
 pub const VFSQRT: u32 = 0x6EA1_F800;
+pub const VFNEG: u32 = 0x6EA0_F800;
 pub const VFRINTM: u32 = 0x4E21_9800;
 pub const VFRINTP: u32 = 0x4EA1_8800;
 pub const VFRINTZ: u32 = 0x4EA1_9800;
@@ -123,10 +126,15 @@ pub fn spread(out: &mut Encoder, width: u8, to: u8, from: u8) {
     out.two(0x4E00_0C00 | (width as u32) << 16, to, from);
 }
 
-/// The lowest lane of a vector in each lane.
+/// One lane of a vector in each lane.
 #[inline(always)]
-pub fn spread_lane(out: &mut Encoder, width: u8, to: u8, from: u8) {
-    out.two(0x4E00_0400 | (width as u32) << 16, to, from);
+pub fn spread_lane(out: &mut Encoder, width: u8, to: u8, from: u8, lane: u8) {
+    out.two(0x4E00_0400 | (lane as u32 * 2 + 1) * width as u32 % 32 << 16, to, from);
+}
+
+#[inline(always)]
+pub fn get_byte(out: &mut Encoder, to: u8, from: u8, lane: u8) {
+    out.two(0x0E00_3C00 | (lane as u32 * 2 + 1) % 32 << 16, to, from);
 }
 
 /// Lane 0 or 1 of eight bytes.
@@ -165,6 +173,12 @@ pub fn shift(out: &mut Encoder, operator: u8, width: u8, to: u8, from: u8, count
         _ => unreachable!(),
     };
     out.two(code | amount << 16, to, from);
+}
+
+/// Adds each lane to the target's after a shift to the right by a constant that isn't zero.
+#[inline(always)]
+pub fn add_shifted(out: &mut Encoder, width: u8, to: u8, from: u8, count: u8) {
+    out.two(0x6F00_1400 | (width as u32 * 16 - count as u32) << 16, to, from);
 }
 
 /// Signed lanes of the low half to twice their size.

@@ -1,13 +1,396 @@
-//! The operations on vectors. Each gives whether it has code.
+//! The operations on vectors. Each gives whether it has code. Their numbers are after x86's
+//! instructions, so some take a few here.
 
-use crate::emit::Place;
-use crate::encode::Encoder;
+use crate::emit::floats::settle;
+use crate::emit::places::{fetch, in_register};
+use crate::emit::{FIRST, OTHER, Place, SECOND, SPARE, THIRD};
+use crate::encode::vectors::*;
+use crate::encode::{Encoder, LO, control, floats, words};
 use flat_ir::*;
 
-pub fn calculate(_out: &mut Encoder, _op: Op, _first: Place, _second: Place, _to: u8) -> bool {
-    false
+pub fn calculate(out: &mut Encoder, op: Op, first: Place, second: Place, to: u8) -> bool {
+    match op.kind {
+        Kind::Lanes => return has_lanes(op.x, op.width) && lanes(out, op, first, second, to),
+        Kind::LanesBy => by_constant(out, op, first, to),
+        Kind::Broadcast => broadcast(out, op.width, first, to),
+        Kind::Signs => return signs(out, op, first, to),
+        Kind::GetLane if op.width == 8 => {
+            let from = in_register(out, first, SPARE);
+            get_half(out, to, from, op.x);
+        }
+        Kind::SetLane if op.width == WOVEN => weave(out, op, first, second, to),
+        Kind::SetLane if op.width == 8 => {
+            let word = in_register(out, second, FIRST);
+            if op.a == ANY {
+                spread(out, 8, to, word);
+            } else {
+                fetch(out, to, first);
+                set_half(out, to, op.x, word);
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
-pub fn multiply_add(_out: &mut Encoder, _op: Op, _left: Place, _right: Place, _more: Place, _to: u8) -> bool {
-    false
+pub fn multiply_add(out: &mut Encoder, op: Op, left: Place, right: Place, more: Place, to: u8) -> bool {
+    let (first, second) = (in_register(out, left, OTHER), in_register(out, right, THIRD));
+    fetch(out, SPARE, more);
+    two_floats(out, VFMLA, op.width, SPARE, first, second);
+    settle_all(out, op.width, &[left, right, more]);
+    fetch(out, to, Place::Register(SPARE));
+    true
+}
+
+/// If any lane of `SPARE` has a NaN, puts the right one there.
+fn settle_all(out: &mut Encoder, width: u8, operands: &[Place]) {
+    two_floats(out, VFCMEQ, width, OTHER, SPARE, SPARE);
+    one(out, NOT, 1, OTHER, OTHER);
+    // Each byte of a NaN is now less by one than zero, and there are at most sixteen.
+    one(out, ADDV, 1, OTHER, OTHER);
+    floats::to_word(out, 4, SECOND, OTHER);
+    let start = control::leap_if_zero(out, SECOND);
+    settle(out, width, operands);
+    control::land(out, start);
+}
+
+/// Of two vectors with one instruction, whose size is that of the lanes.
+fn simple(code: u8) -> Option<u32> {
+    Some(match code {
+        LANE_ADD => VADD,
+        LANE_SUB => VSUB,
+        LANE_MULTIPLY => VMUL,
+        LANE_EQUAL => CMEQ,
+        LANE_GREATER => CMGT,
+        LANE_MIN_SIGNED => SMIN,
+        LANE_MAX_SIGNED => SMAX,
+        LANE_MIN => UMIN,
+        LANE_MAX => UMAX,
+        LANE_ADD_CLAMPED => UQADD,
+        LANE_SUB_CLAMPED => UQSUB,
+        LANE_ADD_CLAMPED_SIGNED => SQADD,
+        LANE_SUB_CLAMPED_SIGNED => SQSUB,
+        LANE_UNPACK_LOW => ZIP1,
+        LANE_UNPACK_HIGH => ZIP2,
+        _ => return None,
+    })
+}
+
+fn of_bits(code: u8) -> Option<u32> {
+    Some(match code {
+        LANE_AND => VAND,
+        LANE_OR => VORR,
+        LANE_XOR => VEOR,
+        _ => return None,
+    })
+}
+
+/// Of two vectors of floats. The last says whether a NaN may come out.
+fn of_floats(code: u8) -> Option<(u32, bool)> {
+    Some(match code {
+        LANE_FLOAT_ADD => (VFADD, true),
+        LANE_FLOAT_SUB => (VFSUB, true),
+        LANE_FLOAT_MULTIPLY => (VFMUL, true),
+        LANE_FLOAT_DIVIDE => (VFDIV, true),
+        LANE_FLOAT_EQUAL => (VFCMEQ, false),
+        _ => return None,
+    })
+}
+
+/// Of the second operand alone.
+fn of_one(code: u8) -> Option<u32> {
+    Some(match code {
+        LANE_FLOAT_TO_ZERO => VFRINTZ,
+        LANE_FLOAT_DOWN => VFRINTM,
+        LANE_FLOAT_UP => VFRINTP,
+        LANE_INTS_TO_SINGLES => VSCVTF,
+        LANE_SINGLES_TO_DOUBLES => FCVTL,
+        LANE_DOUBLES_TO_SINGLES => FCVTN,
+        _ => return None,
+    })
+}
+
+/// How the lanes of both go to half their size: the instruction for the first, and for the second.
+fn packing(code: u8) -> Option<(u32, u32, u8)> {
+    Some(match code {
+        LANE_PACK_WORDS_SIGNED => (SQXTN, SQXTN2, 1),
+        LANE_PACK_DOUBLES_SIGNED => (SQXTN, SQXTN2, 2),
+        LANE_PACK_WORDS => (SQXTUN, SQXTUN2, 1),
+        LANE_PACK_DOUBLES => (SQXTUN, SQXTUN2, 2),
+        _ => return None,
+    })
+}
+
+fn lanes(out: &mut Encoder, op: Op, first: Place, second: Place, to: u8) -> bool {
+    let (code, width) = (op.x, op.width);
+    let right = in_register(out, second, OTHER);
+    if let Some(it) = of_one(code) {
+        let width = match code {
+            LANE_INTS_TO_SINGLES => 4,
+            LANE_SINGLES_TO_DOUBLES | LANE_DOUBLES_TO_SINGLES => 8,
+            _ => width,
+        };
+        one_float(out, it, width, to, right);
+        return true;
+    }
+    match code {
+        LANE_MAGNITUDE => {
+            one(out, ABS, width, to, right);
+            return true;
+        }
+        LANE_EXTEND => {
+            widen(out, width, to, right);
+            return true;
+        }
+        LANE_SPREAD => {
+            spread_lane(out, width, to, right, 0);
+            return true;
+        }
+        LANE_INTS_TO_DOUBLES => {
+            widen(out, 4, to, right);
+            one_float(out, VSCVTF, 8, to, to);
+            return true;
+        }
+        LANE_SINGLES_TO_INTS | LANE_DOUBLES_TO_INTS => {
+            to_integers(out, if code == LANE_SINGLES_TO_INTS { 4 } else { 8 }, right, to);
+            return true;
+        }
+        LANE_FLOAT_ROOT => {
+            one_float(out, VFSQRT, width, SPARE, right);
+            settle_all(out, width, &[second]);
+            fetch(out, to, Place::Register(SPARE));
+            return true;
+        }
+        _ => {}
+    }
+    let left = in_register(out, first, SPARE);
+    if let Some(it) = simple(code) {
+        two(out, it, width, to, left, right);
+    } else if let Some(it) = of_bits(code) {
+        two(out, it, 1, to, left, right);
+    } else if let Some((it, may_be_nan)) = of_floats(code) {
+        two_floats(out, it, width, if may_be_nan { SPARE } else { to }, left, right);
+        if may_be_nan {
+            settle_all(out, width, &[first, second]);
+            fetch(out, to, Place::Register(SPARE));
+        }
+    } else if let Some((low, high, width)) = packing(code) {
+        one(out, low, width, SPARE, left);
+        one(out, high, width, SPARE, right);
+        fetch(out, to, Place::Register(SPARE));
+    } else {
+        return rest(out, op, left, right, to);
+    }
+    true
+}
+
+/// Those that take a few instructions.
+fn rest(out: &mut Encoder, op: Op, left: u8, right: u8, to: u8) -> bool {
+    let (code, width) = (op.x, op.width);
+    match code {
+        LANE_AND_NOT => two(out, VBIC, 1, to, right, left),
+        LANE_PICK => {
+            // An index with its top bit set gives zero, and otherwise only the low four bits count.
+            words::constant(out, SECOND, 0x8F);
+            spread(out, 1, THIRD, SECOND);
+            two(out, VAND, 1, THIRD, right, THIRD);
+            two(out, TBL, 1, to, left, THIRD);
+        }
+        LANE_MULTIPLY_LONG | LANE_MULTIPLY_LONG_SIGNED => {
+            one(out, XTN, 4, SPARE, left);
+            one(out, XTN, 4, OTHER, right);
+            two(out, if code == LANE_MULTIPLY_LONG { UMULL } else { SMULL }, 4, to, SPARE, OTHER);
+        }
+        LANE_MULTIPLY_HIGH | LANE_MULTIPLY_HIGH_SIGNED => {
+            let (low, high) = if code == LANE_MULTIPLY_HIGH { (UMULL, UMULL2) } else { (SMULL, SMULL2) };
+            two(out, high, 2, THIRD, left, right);
+            two(out, low, 2, SPARE, left, right);
+            two(out, UZP2, 2, to, SPARE, THIRD);
+        }
+        LANE_DISTANCES => {
+            two(out, UABD, 1, to, left, right);
+            for width in [1, 2, 4] {
+                one(out, UADDLP, width, to, to);
+            }
+        }
+        LANE_ALL_LEFT | LANE_ALL_RIGHT | LANE_ALL_RIGHT_SIGNED => all_by(out, code, width, left, right, to),
+        LANE_EACH_LEFT | LANE_EACH_RIGHT | LANE_EACH_RIGHT_SIGNED => each_by(out, code, width, left, right, to),
+        // The second operand comes out if neither is greater. The mask has to be in the target.
+        LANE_FLOAT_MIN => {
+            two_floats(out, VFCMGT, width, THIRD, right, left);
+            choose(out, left, right, to);
+        }
+        LANE_FLOAT_MAX => {
+            two_floats(out, VFCMGT, width, THIRD, left, right);
+            choose(out, left, right, to);
+        }
+        LANE_FLOAT_LESS => two_floats(out, VFCMGT, width, to, right, left),
+        LANE_FLOAT_LESS_OR_EQUAL => two_floats(out, VFCMGE, width, to, right, left),
+        LANE_FLOAT_NOT_EQUAL => {
+            two_floats(out, VFCMEQ, width, to, left, right);
+            one(out, NOT, 1, to, to);
+        }
+        LANE_ALIGN.. => {
+            let count = code - LANE_ALIGN;
+            if count < 16 {
+                skip(out, to, right, left, count);
+            } else {
+                zero(out, THIRD);
+                skip(out, to, left, THIRD, count - 16);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The first where `THIRD` has ones, or the second.
+#[inline(always)]
+fn choose(out: &mut Encoder, first: u8, second: u8, to: u8) {
+    two(out, VBSL, 1, THIRD, first, second);
+    fetch(out, to, Place::Register(THIRD));
+}
+
+/// Shifts each lane by the low eight bytes of the second operand. A count of a lane's bits or more
+/// gives zero, or only copies of the sign.
+fn all_by(out: &mut Encoder, code: u8, width: u8, left: u8, right: u8, to: u8) {
+    // The instruction takes a small signed count.
+    get_half(out, SECOND, right, 0);
+    words::constant(out, FIRST, width as u64 * 8);
+    words::alu(out, CMP, 8, FIRST, SECOND, FIRST);
+    words::select(out, LO, SECOND, SECOND, FIRST);
+    if code != LANE_ALL_LEFT {
+        words::alu(out, SUB, 8, SECOND, crate::encode::ZERO, SECOND);
+    }
+    spread(out, width, THIRD, SECOND);
+    two(out, if code == LANE_ALL_RIGHT_SIGNED { SSHL } else { USHL }, width, to, left, THIRD);
+}
+
+/// The same with a count for each lane, of four bytes or eight.
+fn each_by(out: &mut Encoder, code: u8, width: u8, left: u8, right: u8, to: u8) {
+    let bits = width as u64 * 8;
+    if code == LANE_EACH_RIGHT_SIGNED {
+        words::constant(out, SECOND, bits - 1);
+        spread(out, width, THIRD, SECOND);
+        two(out, UMIN, width, THIRD, THIRD, right);
+        one(out, NEG, width, THIRD, THIRD);
+        return two(out, SSHL, width, to, left, THIRD);
+    }
+    words::constant(out, SECOND, bits);
+    spread(out, width, THIRD, SECOND);
+    two(out, CMHI, width, THIRD, THIRD, right);
+    let mut count = right;
+    if code == LANE_EACH_RIGHT {
+        one(out, NEG, width, OTHER, right);
+        count = OTHER;
+    }
+    two(out, USHL, width, SPARE, left, count);
+    two(out, VAND, 1, to, SPARE, THIRD);
+}
+
+/// To numbers of four bytes. What is out of range gives the least.
+fn to_integers(out: &mut Encoder, width: u8, from: u8, to: u8) {
+    let (bound, least) = if width == 4 { (0x4F00_0000, 1 << 31) } else { (0x41E0_0000_0000_0000, 1 << 63) };
+    words::constant(out, SECOND, bound);
+    spread(out, width, THIRD, SECOND);
+    // A NaN isn't below it either. What is too far below zero gives the least anyway.
+    two_floats(out, VFCMGT, width, THIRD, THIRD, from);
+    one_float(out, VFCVTZS, width, SPARE, from);
+    words::constant(out, SECOND, least);
+    spread(out, width, OTHER, SECOND);
+    two(out, VBSL, 1, THIRD, SPARE, OTHER);
+    if width == 4 {
+        fetch(out, to, Place::Register(THIRD));
+    } else {
+        one(out, SQXTN, 4, to, THIRD);
+    }
+}
+
+fn broadcast(out: &mut Encoder, width: u8, value: Place, to: u8) {
+    if let Place::Constant(0) = value {
+        return zero(out, to);
+    }
+    let from = in_register(out, value, FIRST);
+    spread(out, width, to, from);
+}
+
+fn by_constant(out: &mut Encoder, op: Op, value: Place, to: u8) {
+    let (width, bits) = (op.width, op.width as u32 * 8);
+    if op.x == SHUFFLE {
+        let from = in_register(out, value, SPARE);
+        return shuffle(out, byte(op.d), from, to);
+    }
+    if op.d >= bits && op.x != SAR {
+        return zero(out, to);
+    }
+    let count = op.d.min(bits - 1);
+    if count == 0 {
+        return fetch(out, to, value);
+    }
+    let from = in_register(out, value, SPARE);
+    shift(out, op.x, width, to, from, byte(count));
+}
+
+/// Each two bits of the order pick four bytes.
+fn shuffle(out: &mut Encoder, order: u8, from: u8, to: u8) {
+    let picks = |index: u8| order >> (index * 2) as u32 & 3;
+    if order == 0x4E {
+        return skip(out, to, from, from, 8);
+    } else if order == 0x44 || order == 0xEE {
+        return spread_lane(out, 8, to, from, picks(0) / 2);
+    } else if (1..4).all(|index| picks(index) == picks(0)) {
+        return spread_lane(out, 4, to, from, picks(0));
+    }
+    // The lanes that stay are copied first, and then each of the others.
+    fetch(out, OTHER, Place::Register(from));
+    for index in 0..4 {
+        if picks(index) != index {
+            set_lane(out, 4, OTHER, index, from, picks(index));
+        }
+    }
+    fetch(out, to, Place::Register(OTHER));
+}
+
+/// The top bit of each lane, by moving them together two at a time.
+fn signs(out: &mut Encoder, op: Op, value: Place, to: u8) -> bool {
+    if !matches!(op.width, 1 | 4 | 8) {
+        return false;
+    }
+    let from = in_register(out, value, SPARE);
+    shift(out, SHR, op.width, SPARE, from, op.width * 8 - 1);
+    let steps: &[(u8, u8)] = match op.width {
+        1 => &[(2, 7), (4, 14), (8, 28)],
+        4 => &[(8, 31)],
+        _ => &[],
+    };
+    for (width, count) in steps {
+        add_shifted(out, *width, SPARE, SPARE, *count);
+    }
+    get_byte(out, to, SPARE, 0);
+    get_byte(out, SECOND, SPARE, 8);
+    words::alu_shifted(out, OR, 4, to, to, SECOND, 8 / op.width);
+    if op.x != 0 {
+        words::immediate(out, XOR, 4, to, to, 0xFFFF);
+    }
+    true
+}
+
+fn weave(out: &mut Encoder, op: Op, first: Place, second: Place, to: u8) {
+    let left = bring(out, first, op.x / FIRST_IS_WORD % 2 == 1, SPARE);
+    if op.x % 4 == WEAVE_FOURS {
+        return shuffle(out, byte(op.d), left, to);
+    }
+    let right = bring(out, second, op.x / SECOND_IS_WORD == 1, OTHER);
+    let width = if matches!(op.d, 1 | 2 | 4) { byte(op.d) } else { 8 };
+    two(out, if op.x % 4 == WEAVE_LOW { ZIP1 } else { ZIP2 }, width, to, left, right);
+}
+
+/// Gives the vector register that has it.
+fn bring(out: &mut Encoder, from: Place, is_word: bool, scratch: u8) -> u8 {
+    if !is_word {
+        return in_register(out, from, scratch);
+    }
+    let word = in_register(out, from, FIRST);
+    floats::from_word(out, 8, scratch, word);
+    scratch
 }

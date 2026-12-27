@@ -1,0 +1,368 @@
+//! Tests the code for each operation on floats and vectors. `make PATH` writes an executable that runs
+//! them all and prints the results, and `check PATH` compares those with what a model gives.
+
+mod model;
+
+use flat::emit::{Place, floats, places, vectors};
+use flat::encode::memory::{self, at};
+use flat::encode::{Encoder, control, words};
+use flat_ir::*;
+use image::{CODE, CONSTANTS, Image, Link, Place as Position, ZEROS};
+use model::{Bytes, FLOATS, VECTORS};
+use object::{Code, Runtime, Symbol};
+
+/// Where the results go, and where the operands come from.
+const RESULTS: u8 = 20;
+const OPERANDS: u8 = 19;
+/// The first registers for floats that nothing else here uses.
+const V: u8 = 40;
+
+/// One operation, by the numbers of its operands among those that its kind takes.
+#[derive(Clone, Copy)]
+struct Case {
+    op: Op,
+    operands: [usize; 3],
+    /// Which registers it has.
+    form: usize,
+}
+
+fn main() {
+    let mut words = std::env::args();
+    words.next();
+    let (Some(what), Some(path)) = (words.next(), words.next()) else {
+        fail("what?");
+    };
+    let mut cases = Vec::new();
+    collect(&mut cases);
+    if what == "make" {
+        make(&cases, &path);
+    } else {
+        check(&cases, &path);
+    }
+}
+
+/// A panic wouldn't say why.
+fn fail(why: &str) -> ! {
+    eprintln!("{why}");
+    std::process::exit(1)
+}
+
+fn collect(cases: &mut Vec<Case>) {
+    for code in 0..96u8 {
+        for width in [1u8, 2, 4, 8] {
+            if has_lanes(code, width) {
+                pairs(cases, op(Kind::Lanes, width, code, FLOAT, 1, 1), VECTORS.len());
+            }
+        }
+    }
+    for width in [1u8, 2, 4, 8] {
+        for (operator, least) in [(SHL, 2u8), (SHR, 2), (SAR, 2)] {
+            if width < least || operator == SAR && width == 8 {
+                continue;
+            }
+            for d in [0, 1, 7, width as u32 * 8 - 1, width as u32 * 8, 200] {
+                singles(cases, Op { d, ..op(Kind::LanesBy, width, operator, FLOAT, 1, ANY) }, VECTORS.len());
+            }
+        }
+        singles(cases, op(Kind::Broadcast, width, 0, FLOAT, 1, ANY), WORDS.len());
+        if width != 2 {
+            singles(cases, op(Kind::Signs, width, 0, 2, 1, ANY), VECTORS.len());
+            singles(cases, op(Kind::Signs, width, 1, 2, 1, ANY), VECTORS.len());
+        }
+    }
+    for d in 0..256 {
+        cases.push(Case { op: Op { d, ..op(Kind::LanesBy, 4, SHUFFLE, FLOAT, 1, ANY) }, operands: [2, 0, 0], form: d as usize % 4 });
+        cases.push(Case { op: Op { d, ..op(Kind::SetLane, WOVEN, WEAVE_FOURS, FLOAT, 1, 1) }, operands: [2, 5, 0], form: d as usize % 4 });
+    }
+    for lane in 0..2u8 {
+        singles(cases, op(Kind::GetLane, 8, lane, 8, 1, ANY), VECTORS.len());
+        pairs(cases, op(Kind::SetLane, 8, lane, FLOAT, 1, 1), 6);
+        pairs(cases, op(Kind::SetLane, 8, lane, FLOAT, ANY, 1), 6);
+    }
+    for way in 0..16u8 {
+        for d in [1, 2, 4, 8] {
+            pairs(cases, Op { d, ..op(Kind::SetLane, WOVEN, way / 4 * 4 + way % 2, FLOAT, 1, 1) }, 6);
+        }
+        cases.push(Case { op: Op { d: 0x1B, ..op(Kind::SetLane, WOVEN, way / 4 * 4 + 2, FLOAT, 1, 1) }, operands: [3, 2, 0], form: 1 });
+    }
+    for width in [4u8, 8] {
+        for code in [0x58u8, 0x59, 0x5C, 0x5E] {
+            pairs(cases, op(Kind::FloatBinary, width, code, FLOAT, 1, 1), FLOATS);
+        }
+        for code in [0x51u8, 0x5A, TO_EVEN, DOWN, UP, TO_ZERO] {
+            singles(cases, op(Kind::FloatUnary, width, code, FLOAT, 1, ANY), FLOATS);
+        }
+        for condition in [BELOW, ABOVE_OR_EQUAL, EQUAL, NOT_EQUAL, BELOW_OR_EQUAL, ABOVE, PARITY, NO_PARITY] {
+            pairs(cases, op(Kind::Compare, width, condition, 1, 1, 1), FLOATS);
+            pairs(cases, op(Kind::Branch, width, condition, 1, 1, 1), FLOATS);
+        }
+        singles(cases, op(Kind::FloatToInt, width, 0, 8, 1, ANY), FLOATS);
+        singles(cases, op(Kind::FromFloat, width, 0, 8, 1, ANY), FLOATS);
+        singles(cases, op(Kind::ToFloat, width, 0, FLOAT, 1, ANY), WORDS.len());
+        singles(cases, op(Kind::IntToFloat, width, 0, FLOAT, 1, ANY), WORDS.len());
+        for x in 0..2u8 {
+            let count = if x == 0 { FLOATS } else { VECTORS.len() };
+            for index in 0..count * count {
+                for third in [0, 3, 5, 8, 11] {
+                    let operands = [index / count, index % count, third];
+                    cases.push(Case { op: op(Kind::FloatMulAdd, width, x, FLOAT, 1, 1), operands, form: (index + third) % 6 });
+                }
+            }
+        }
+    }
+}
+
+const WORDS: [u64; 12] = [
+    0,
+    1,
+    0x80,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x7FFF_FFFF_FFFF_FFFF,
+    0x8000_0000_0000_0000,
+    0x0123_4567_89AB_CDEF,
+    0x0020_0000_0000_0001,
+    0x0000_0000_8000_0000,
+    0x7FA0_0001,
+    0x4340_0000_0000_0003,
+    0x0100_0001,
+];
+
+fn pairs(cases: &mut Vec<Case>, op: Op, count: usize) {
+    for index in 0..count * count {
+        cases.push(Case { op, operands: [index / count, index % count, 0], form: (index / count + index) % 6 });
+    }
+}
+
+fn singles(cases: &mut Vec<Case>, op: Op, count: usize) {
+    for first in 0..count {
+        cases.push(Case { op, operands: [first, 0, 0], form: first % 4 });
+    }
+}
+
+/// Whether the operand is a word.
+fn is_word(op: Op, index: usize) -> bool {
+    match op.kind {
+        Kind::Broadcast | Kind::ToFloat | Kind::IntToFloat => true,
+        Kind::SetLane if op.width == WOVEN => op.x / (FIRST_IS_WORD << index as u8) % 2 == 1,
+        Kind::SetLane => index == 1,
+        _ => false,
+    }
+}
+
+fn gives_word(op: Op) -> bool {
+    matches!(op.kind, Kind::Signs | Kind::GetLane | Kind::Compare | Kind::Branch | Kind::FloatToInt | Kind::FromFloat)
+}
+
+fn is_scalar(op: Op) -> bool {
+    match op.kind {
+        Kind::FloatMulAdd => op.x == 0,
+        Kind::FloatBinary | Kind::FloatUnary | Kind::Compare | Kind::Branch | Kind::FloatToInt | Kind::FromFloat => true,
+        _ => false,
+    }
+}
+
+/// The sixteen bytes of an operand.
+fn operand(it: &Case, index: usize) -> Bytes {
+    let which = it.operands[index];
+    if is_word(it.op, index) {
+        return model::from_halves(WORDS[which % WORDS.len()], 0);
+    } else if is_scalar(it.op) {
+        // The bytes above a float are no part of it.
+        let bits = model::float(it.op.width, which);
+        let above = if it.op.width == 4 { 0x7FC0_0000_0000_0000 } else { 0 };
+        return model::from_halves(bits | above, 0x7FF8_0000_0000_0000);
+    }
+    VECTORS[which]
+}
+
+fn make(cases: &[Case], path: &str) {
+    let mut image = Image::new();
+    let mut operands = Vec::new();
+    let mut out = Encoder::new();
+    let e = &mut out;
+    memory::push_pair(e, 30, 19, 16);
+    control::address_of(e, OPERANDS, Symbol::Runtime(Runtime::Table(0)));
+    control::address_of(e, RESULTS, Symbol::Runtime(Runtime::Table(1)));
+    words::immediate(e, SUB, 8, RSP, RSP, 64);
+    for (number, it) in cases.iter().enumerate() {
+        for index in 0..3 {
+            operands.extend_from_slice(&operand(it, index));
+        }
+        run(e, it, number as u32);
+    }
+    words::immediate(e, ADD, 8, RSP, RSP, 64);
+    words::constant(e, 0, (-11i32) as u32 as u64);
+    control::call_symbol(e, Symbol::Runtime(Runtime::Table(3)));
+    control::address_of(e, 1, Symbol::Runtime(Runtime::Table(1)));
+    words::constant(e, 2, cases.len() as u64 * 16);
+    control::address_of(e, 3, Symbol::Runtime(Runtime::Table(2)));
+    words::constant(e, 4, 0);
+    control::call_symbol(e, Symbol::Runtime(Runtime::Table(4)));
+    words::constant(e, 0, 0);
+    control::call_symbol(e, Symbol::Runtime(Runtime::Table(5)));
+    let code = finish(e);
+
+    let entry = image.add(CODE, code.bytes(), 4);
+    let mut places = Vec::new();
+    places.push(image.add(CONSTANTS, &operands, 16));
+    places.push(image.reserve(ZEROS, cases.len() as u32 * 16, 16));
+    places.push(image.reserve(ZEROS, 4, 4));
+    for name in ["GetStdHandle", "WriteFile", "ExitProcess"] {
+        let slot = image.import("kernel32", name);
+        let mut out = Encoder::new();
+        control::address_of(&mut out, 16, Symbol::Runtime(Runtime::Start));
+        let mut bytes = finish(&mut out).bytes().to_vec();
+        // `ldr` in place of `add`, and then the jump.
+        bytes.truncate(4);
+        memory::load(&mut out, 8, 16, at(16, 0), false);
+        control::jump_to_register(&mut out, 16);
+        bytes.extend_from_slice(finish(&mut out).bytes());
+        let stub = image.add(CODE, &bytes, 4);
+        image.link(stub, Link::Slot, slot);
+        places.push(stub);
+    }
+    for it in code.relocations() {
+        let Symbol::Runtime(Runtime::Table(index)) = it.target() else {
+            fail("another symbol");
+        };
+        let link = if index < 3 { Link::Address } else { Link::Branch };
+        image.link(Position { section: CODE, offset: entry.offset + it.offset() }, link, places[index as usize]);
+    }
+    match image.write(entry) {
+        Ok(bytes) => assert!(std::fs::write(path, &bytes).is_ok()),
+        Err(why) => fail(&format!("{why}")),
+    }
+}
+
+/// Each form has the operands elsewhere: all apart, or one of them where the result goes, or the same
+/// one twice, or in the frame.
+fn run(e: &mut Encoder, it: &Case, number: u32) {
+    let op = it.op;
+    let to = if gives_word(op) { 5 } else { V };
+    let mut places = [Place::Constant(0); 3];
+    for index in 0..3 {
+        let takes = [op.a != ANY, op.b != ANY, op.kind == Kind::FloatMulAdd][index];
+        if !takes {
+            continue;
+        }
+        let from = at(OPERANDS, index as u32 * 16);
+        let is_word = is_word(op, index);
+        let own = if index + 1 == it.form && is_word == gives_word(op) {
+            to
+        } else {
+            index as u8 + if is_word { 6 } else { V + 1 }
+        };
+        if it.form == 4 || it.form == 5 && index == 0 {
+            memory::load_float(e, 16, V + 7, from);
+            memory::store_float(e, 16, V + 7, at(RSP, index as u32 * 16));
+            places[index] = Place::Slot(index as u32 * 16);
+        } else if is_word {
+            memory::load(e, 8, own, from, false);
+            places[index] = Place::Register(own);
+        } else {
+            memory::load_float(e, 16, own, from);
+            places[index] = Place::Register(own);
+        }
+    }
+    let [first, second, third] = places;
+    let is_done = match op.kind {
+        Kind::Lanes | Kind::LanesBy | Kind::Broadcast | Kind::Signs | Kind::GetLane | Kind::SetLane => {
+            vectors::calculate(e, op, first, second, to)
+        }
+        Kind::FloatMulAdd if op.x != 0 => vectors::multiply_add(e, op, first, second, third, to),
+        Kind::Compare => floats::from_comparison(e, op, first, second, to),
+        Kind::Branch => {
+            words::constant(e, to, 1);
+            let is_done = floats::branch(e, op, op.x, first, second, number);
+            words::constant(e, to, 0);
+            e.bind(number);
+            is_done
+        }
+        _ => floats::calculate(e, op, first, second, third, to),
+    };
+    if !is_done {
+        fail(&format!("{}: not implemented", name(it)));
+    }
+    if to < XMM0 {
+        memory::store(e, 8, to, at(RESULTS, 0));
+    } else {
+        places::fetch(e, V, Place::Register(to));
+        memory::store_float(e, 16, V, at(RESULTS, 0));
+    }
+    words::immediate(e, ADD, 8, OPERANDS, OPERANDS, 48);
+    words::immediate(e, ADD, 8, RESULTS, RESULTS, 16);
+}
+
+fn finish(out: &mut Encoder) -> Code {
+    let code = out.finish();
+    out.clear();
+    match code {
+        Some(code) => code,
+        None => fail("no code"),
+    }
+}
+
+fn name(it: &Case) -> String {
+    let op = it.op;
+    let kind = match op.kind {
+        Kind::Lanes => "lanes",
+        Kind::LanesBy => "lanes by constant",
+        Kind::Broadcast => "broadcast",
+        Kind::Signs => "signs",
+        Kind::GetLane => "get lane",
+        Kind::SetLane => "set lane",
+        Kind::FloatMulAdd => "float mul add",
+        Kind::Compare => "compare",
+        Kind::Branch => "branch",
+        Kind::FloatBinary => "float binary",
+        Kind::FloatUnary => "float unary",
+        Kind::FloatToInt => "float to int",
+        Kind::IntToFloat => "int to float",
+        Kind::FromFloat => "from float",
+        _ => "to float",
+    };
+    format!("{kind} {} of {} bytes with {:#x} in form {}", op.x, op.width, op.d, it.form)
+}
+
+fn check(cases: &[Case], path: &str) {
+    let Ok(said) = std::fs::read(path) else {
+        fail(&format!("can't read {path}"));
+    };
+    if said.len() != cases.len() * 16 {
+        fail(&format!("{} bytes for {} cases", said.len(), cases.len()));
+    }
+    let mut wrong = 0u32;
+    for (number, it) in cases.iter().enumerate() {
+        let op = it.op;
+        let (first, second, third) = (operand(it, 0), operand(it, 1), operand(it, 2));
+        let wanted = match op.kind {
+            Kind::Lanes => model::lanes(op.x, op.width, &first, &second),
+            _ => model::other(op, &first, &second, &third),
+        };
+        let mut count = 16;
+        if is_scalar(op) && !gives_word(op) || matches!(op.kind, Kind::ToFloat | Kind::IntToFloat) {
+            count = op.width as usize;
+            if op.kind == Kind::FloatUnary && op.x == 0x5A {
+                count = 12 - count;
+            }
+        } else if gives_word(op) || op.kind == Kind::SetLane && op.a == ANY && op.x == 0 {
+            count = 8;
+        } else if op.kind == Kind::SetLane && op.a == ANY {
+            // Only the lane that it sets.
+            if said[number * 16 + 8..number * 16 + 16] == wanted[8..] {
+                continue;
+            }
+        }
+        let given = &said[number * 16..number * 16 + count];
+        if given != &wanted[..count] {
+            wrong += 1;
+            if wrong <= 30 {
+                println!("{}: {} {} {} gives {}, not {}", name(it), model::text(&first), model::text(&second), model::text(&third), model::text(given), model::text(&wanted[..count]));
+            }
+        }
+    }
+    if wrong > 0 {
+        fail(&format!("{wrong} of {} are wrong", cases.len()));
+    }
+    println!("{} operations are right", cases.len());
+}

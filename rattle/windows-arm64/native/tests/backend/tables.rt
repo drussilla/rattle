@@ -1,0 +1,167 @@
+//! Tables: what a program finds out at run time about a type that it doesn't know.
+#![dialect(Rust)]
+
+use std::fmt::Debug;
+use std::hint::black_box;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+trait Named {
+    fn name(&self) -> String;
+    fn twice(&self) -> String {
+        format!("{0}{0}", self.name())
+    }
+}
+
+trait Shape: Named {
+    fn area(&self) -> f64;
+    fn wide(&self, more: u64) -> Wide;
+    fn grow(&mut self, by: u32);
+    fn eat(self: Box<Self>) -> u64;
+}
+
+#[derive(Debug)]
+struct Square<T> {
+    side: T,
+    label: &'static str,
+}
+
+impl<T: Copy + Into<f64> + Debug> Named for Square<T> {
+    fn name(&self) -> String {
+        format!("{}<{:?}>", self.label, self.side)
+    }
+}
+
+impl<T: Copy + Into<f64> + From<u8> + std::ops::Add<Output = T> + Debug> Shape for Square<T> {
+    fn area(&self) -> f64 {
+        self.side.into() * self.side.into()
+    }
+    fn wide(&self, more: u64) -> Wide {
+        Wide { a: more, b: size_of::<T>() as u64, c: self.side.into() as u64 }
+    }
+    fn grow(&mut self, by: u32) {
+        for _ in 0..by {
+            self.side = self.side + T::from(1);
+        }
+    }
+    fn eat(self: Box<Self>) -> u64 {
+        self.side.into() as u64 + 1000
+    }
+}
+
+struct Dot([u8; 3]);
+
+impl Named for Dot {
+    fn name(&self) -> String {
+        String::from("dot")
+    }
+    fn twice(&self) -> String {
+        String::from("two dots")
+    }
+}
+
+impl Shape for Dot {
+    fn area(&self) -> f64 {
+        0.25
+    }
+    fn wide(&self, more: u64) -> Wide {
+        Wide { a: self.0[0] as u64, b: self.0[1] as u64 + more, c: self.0[2] as u64 }
+    }
+    fn grow(&mut self, by: u32) {
+        self.0[1] = self.0[1].wrapping_add(by as u8);
+    }
+    fn eat(self: Box<Self>) -> u64 {
+        self.0[2] as u64
+    }
+}
+
+impl Drop for Dot {
+    fn drop(&mut self) {
+        println!("dropped a dot of {}", self.0[1]);
+    }
+}
+
+#[inline(never)]
+fn show(it: &mut dyn Shape) {
+    it.grow(2);
+    println!("{} {} {:.3} {:?}", it.name(), it.twice(), it.area(), it.wide(5));
+    println!("size {} align {}", size_of_val(it), align_of_val(it));
+}
+
+#[inline(never)]
+fn first<T: Copy + Debug>(items: &[T]) -> String {
+    format!("{:?} of {}", items[0], size_of::<T>())
+}
+
+#[inline(never)]
+fn plus<const N: u32>(it: u32) -> u32 {
+    it + N
+}
+
+static STEPS: [fn(u32) -> u32; 3] = [plus::<1>, plus::<10>, plus::<100>];
+static BY_NAME: [(&str, &(dyn Named + Sync)); 2] =
+    [("small", &Square { side: 2u8, label: "s" }), ("real", &Square { side: 2.5f32, label: "r" })];
+
+#[inline(never)]
+fn apply(all: &[&dyn Fn(u64, &str) -> String], word: u64) {
+    for it in all {
+        println!("{}", it(word, "x"));
+    }
+}
+
+#[inline(never)]
+fn count(mut each: Box<dyn FnMut(u32) -> bool>) -> u32 {
+    let mut done = 0;
+    while each(done) {
+        done += 1;
+    }
+    done
+}
+
+fn main() {
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+    shapes.push(Box::new(Square { side: 3u8, label: "byte" }));
+    shapes.push(Box::new(Square { side: 1.5f64, label: "float" }));
+    shapes.push(Box::new(Dot([1, 2, 3])));
+    shapes.push(Box::new(Square { side: 7u32, label: "word" }));
+    shapes.push(Box::new(Dot([4, 5, 6])));
+    for it in shapes.iter_mut() {
+        show(&mut **it);
+    }
+    let last = shapes.pop().unwrap();
+    println!("ate {}", last.eat());
+    println!("ate {}", shapes.remove(0).eat());
+    drop(shapes);
+
+    for (number, step) in STEPS.iter().enumerate() {
+        println!("step {number} gives {}", step(black_box(5)));
+    }
+    for (name, it) in BY_NAME {
+        println!("{name} is {} or {}", it.name(), it.twice());
+    }
+
+    let base = black_box(40u64);
+    let text = String::from("owned");
+    let adds = |it: u64, by: &str| format!("{by}{}", it + base);
+    let owns = move |it: u64, by: &str| format!("{text}{by}{it}");
+    apply(&[&adds, &owns, &|_, by| by.repeat(3)], 2);
+    let mut left = black_box(6u32);
+    println!("counted {}", count(Box::new(move |done| {
+        left -= 1;
+        left > done
+    })));
+
+    let pick: [fn(&[u16]) -> String; 1] = [first::<u16>];
+    println!("{} {}", pick[black_box(0)](&[7, 8]), first(&[Wide { a: 1, b: 2, c: 3 }]));
+    let some: [&dyn Debug; 5] = [&1u8, &"two", &3.5f32, &[4i64, -4], &Some(Wide { a: 5, b: 6, c: 7 })];
+    for it in some {
+        println!("{it:?} has {} bytes", size_of_val(it));
+    }
+    let slice: Box<[Wide]> = vec![Wide { a: 1, b: 1, c: 1 }; black_box(3)].into_boxed_slice();
+    println!("{} {}", size_of_val(&*slice), align_of_val("text"));
+}

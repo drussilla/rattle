@@ -1,17 +1,169 @@
 //! The operations on floats. Each gives whether it has code.
+//!
+//! Where the standard leaves a choice, that is x86's here too, so that a program and the compiler that
+//! works out its constants agree everywhere. The two processors differ in which NaN comes out and in what
+//! a number that is out of range gives.
 
-use crate::emit::Place;
-use crate::encode::Encoder;
+use crate::emit::places::{fetch, in_register};
+use crate::emit::{OTHER, Place, SECOND, SPARE, THIRD, vectors};
+use crate::encode::vectors::{VBSL, VFADD, VFCMEQ, VFNEG, one_float, two, two_floats};
+use crate::encode::{EQ, Encoder, GE, GT, LE, LT, NE, VC, VS, control, floats, words};
 use flat_ir::*;
 
-pub fn from_comparison(_out: &mut Encoder, _op: Op, _left: Place, _right: Place, _to: u8) -> bool {
-    false
+// These opcodes are x86's.
+const ROOT: u8 = 0x51;
+const TO_OTHER_WIDTH: u8 = 0x5A;
+
+/// The arithmetic on one float and on each lane of a vector.
+fn arithmetic(opcode: u8) -> Option<u32> {
+    match opcode {
+        0x58 => Some(floats::FADD),
+        0x59 => Some(floats::FMUL),
+        0x5C => Some(floats::FSUB),
+        0x5E => Some(floats::FDIV),
+        _ => None,
+    }
 }
 
-pub fn branch(_out: &mut Encoder, _op: Op, _condition: u8, _left: Place, _right: Place, _label: Label) -> bool {
-    false
+/// Compares two floats, and gives the condition that holds if the operation's does. x86 calls two of
+/// them below, equal and unordered if either is a NaN.
+fn weigh(out: &mut Encoder, condition: u8, width: u8, left: Place, right: Place) -> u8 {
+    let (left, right) = (in_register(out, left, SPARE), in_register(out, right, OTHER));
+    floats::compare(out, width, left, right);
+    match condition {
+        BELOW => LT,
+        ABOVE_OR_EQUAL => GE,
+        BELOW_OR_EQUAL => LE,
+        ABOVE => GT,
+        PARITY => VS,
+        NO_PARITY => VC,
+        _ => {
+            floats::compare_if_ordered(out, width, left, right);
+            if condition == EQUAL { EQ } else { NE }
+        }
+    }
 }
 
-pub fn calculate(_out: &mut Encoder, _op: Op, _first: Place, _second: Place, _third: Place, _to: u8) -> bool {
-    false
+#[inline(always)]
+fn is_known(condition: u8) -> bool {
+    matches!(condition, BELOW..=ABOVE | PARITY | NO_PARITY)
+}
+
+pub fn from_comparison(out: &mut Encoder, op: Op, left: Place, right: Place, to: u8) -> bool {
+    if !is_known(op.x) {
+        return false;
+    }
+    let holds = weigh(out, op.x, op.width, left, right);
+    words::set(out, holds, to);
+    true
+}
+
+pub fn branch(out: &mut Encoder, op: Op, condition: u8, left: Place, right: Place, label: Label) -> bool {
+    if !is_known(condition) {
+        return false;
+    }
+    let holds = weigh(out, condition, op.width, left, right);
+    out.jump(holds, label);
+    true
+}
+
+pub fn calculate(out: &mut Encoder, op: Op, first: Place, second: Place, third: Place, to: u8) -> bool {
+    let width = op.width;
+    match op.kind {
+        Kind::FloatBinary => {
+            let Some(code) = arithmetic(op.x) else {
+                return false;
+            };
+            let (left, right) = (in_register(out, first, SPARE), in_register(out, second, OTHER));
+            floats::binary(out, code, width, SPARE, left, right);
+            settle_one(out, width, &[first, second]);
+            fetch(out, to, Place::Register(SPARE));
+        }
+        Kind::FloatMulAdd => {
+            let (left, right) = (in_register(out, first, SPARE), in_register(out, second, OTHER));
+            let more = in_register(out, third, THIRD);
+            floats::multiply_add(out, width, SPARE, left, right, more);
+            settle_one(out, width, &[first, second, third]);
+            fetch(out, to, Place::Register(SPARE));
+        }
+        Kind::FloatUnary => return unary(out, op, first, to),
+        Kind::ToFloat => {
+            let from = in_register(out, first, SECOND);
+            floats::from_word(out, width, to, from);
+        }
+        Kind::FromFloat => {
+            let from = in_register(out, first, SPARE);
+            floats::to_word(out, width, to, from);
+        }
+        Kind::IntToFloat => {
+            let from = in_register(out, first, SECOND);
+            floats::from_integer(out, width, to, from);
+        }
+        Kind::FloatToInt => to_integer(out, width, first, to),
+        _ => return false,
+    }
+    true
+}
+
+fn unary(out: &mut Encoder, op: Op, value: Place, to: u8) -> bool {
+    let from = in_register(out, value, SPARE);
+    let code = match op.x {
+        TO_EVEN => floats::FRINTN,
+        DOWN => floats::FRINTM,
+        UP => floats::FRINTP,
+        TO_ZERO => floats::FRINTZ,
+        TO_OTHER_WIDTH => {
+            floats::convert(out, op.width, to, from);
+            return true;
+        }
+        ROOT => {
+            floats::unary(out, floats::FSQRT, op.width, SPARE, from);
+            settle_one(out, op.width, &[value]);
+            fetch(out, to, Place::Register(SPARE));
+            return true;
+        }
+        _ => return false,
+    };
+    floats::unary(out, code, op.width, to, from);
+    true
+}
+
+/// A float that is out of range gives the least number. The instruction gives the nearest, or zero for a
+/// NaN. The greatest number is no float, so it only comes from one that is out of range.
+fn to_integer(out: &mut Encoder, width: u8, value: Place, to: u8) {
+    let from = in_register(out, value, SPARE);
+    floats::to_integer(out, width, to, from);
+    // This overflows for just the greatest number, and one more is then the least.
+    words::immediate(out, CMP, 8, to, to, u64::MAX);
+    words::select_next(out, VC, to, to, to);
+    words::constant(out, SECOND, 1 << 63);
+    floats::compare(out, width, from, from);
+    words::select(out, VC, to, to, SECOND);
+}
+
+/// If the result in `SPARE` is a NaN, puts the right one there. The code for that is as for vectors,
+/// since a float is their lowest lane.
+fn settle_one(out: &mut Encoder, width: u8, operands: &[Place]) {
+    floats::compare(out, width, SPARE, SPARE);
+    let start = control::leap(out, VC);
+    settle(out, width, operands);
+    control::land(out, start);
+}
+
+/// Gives each lane of `SPARE` that has a NaN the first of the operands that has one there, but quiet, or
+/// else the NaN below zero. The operands are as they were before the operation.
+pub fn settle(out: &mut Encoder, width: u8, operands: &[Place]) {
+    let (mut held, mut free) = (OTHER, THIRD);
+    two_floats(out, VFCMEQ, width, held, SPARE, SPARE);
+    one_float(out, VFNEG, width, free, SPARE);
+    two(out, VBSL, 1, held, SPARE, free);
+    for index in 0..operands.len() {
+        let from = in_register(out, operands[operands.len() - 1 - index], SPARE);
+        two_floats(out, VFCMEQ, width, free, from, from);
+        // That makes a NaN quiet, and nothing reads what it makes of a number.
+        two_floats(out, VFADD, width, SPARE, from, from);
+        two(out, VBSL, 1, free, held, SPARE);
+        (held, free) = (free, held);
+    }
+    fetch(out, SPARE, Place::Register(held));
 }
