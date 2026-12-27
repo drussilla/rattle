@@ -8,14 +8,18 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
-    [string[]]$Only = @()
+    [string[]]$Only = @(),
+    # A rattle-arm64 that makes the executables, in folders of their own.
+    [string]$BackEnd
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+$making = @{ Compiler = $Compiler }
+if ($BackEnd) { $making.BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path }
 $sources = "$PSScriptRoot/native/tests/library"
 $refused = "$PSScriptRoot/native/tests/refused"
-$root = "$PSScriptRoot/build/native/library-tests"
+$root = "$PSScriptRoot/build/native/library-tests$(if ($BackEnd) { '-arm64' })"
 $programs = @(Get-ChildItem "$sources/*.rt", "$refused/*.rt" | Where-Object { !$Only -or $_.BaseName -in $Only } | Sort-Object Name)
 if ($Only | Where-Object { $_ -notin $programs.BaseName }) { throw "There is no test for each of $Only." }
 
@@ -169,11 +173,11 @@ $special = @{
     }
 }
 
-# A program needs Windows, and the C runtime that clang links until Rattle writes the .exe.
+# A program needs Windows, and the C runtime if clang links it.
 function Assert-Imports([string]$Path) {
     $names = @(llvm-readobj --coff-imports $Path | Where-Object { $_ -match '^  Name: (.+)$' } | ForEach-Object { $Matches[1] })
     if ($LASTEXITCODE -ne 0 -or !$names) { throw "llvm-readobj found no imports in $Path." }
-    $other = $names | Where-Object { $_ -notin 'KERNEL32.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll' -and $_ -notlike 'api-ms-win-crt-*.dll' }
+    $other = $names | Where-Object { $_ -notin 'KERNEL32.dll','ntdll.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll' -and ($BackEnd -or $_ -notlike 'api-ms-win-crt-*.dll') }
     if ($other) { throw "$Path needs $($other -join ', ')." }
 }
 
@@ -181,7 +185,7 @@ function Test-Program([IO.FileInfo]$File) {
     $name = $File.BaseName
     $said = @()
     try {
-        $built = & "$PSScriptRoot/BuildNative.ps1" $File.FullName -Compiler $Compiler -Directory "$root/$name" -InformationVariable said 6>$null
+        $built = & "$PSScriptRoot/BuildNative.ps1" $File.FullName @making -Directory "$root/$name" -InformationVariable said 6>$null
     } catch { throw "$_`n$($said -join "`n")" }
     Assert-Imports $built.Executable
     $work = "$root/$name/work"
@@ -208,7 +212,7 @@ function Test-Program([IO.FileInfo]$File) {
 function Test-Refused([IO.FileInfo]$File) {
     $said = @()
     $built = $null
-    try { $built = & "$PSScriptRoot/BuildNative.ps1" $File.FullName -Compiler $Compiler -Directory "$root/$($File.BaseName)" -InformationVariable said 6>$null }
+    try { $built = & "$PSScriptRoot/BuildNative.ps1" $File.FullName @making -Directory "$root/$($File.BaseName)" -InformationVariable said 6>$null }
     catch { $said += "$_" }
     $text = $said -join "`n"
     if ($built) { throw "It was built.`n$text" }
@@ -218,7 +222,7 @@ function Test-Refused([IO.FileInfo]$File) {
 }
 
 $failed = @()
-if (!$Only) { Assert-Imports $Compiler }
+if (!$Only -and !$BackEnd) { Assert-Imports $Compiler }
 foreach ($file in $programs) {
     try {
         if ($file.DirectoryName -ceq (Get-Item $refused).FullName) { Test-Refused $file } else { Test-Program $file }

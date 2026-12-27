@@ -2,14 +2,20 @@
 # Build and run a program with a compiler that BuildNative.ps1 or TestCompilerCrate.ps1
 # made, and check that it refuses wrong ones. Each of those names its error after `//=`.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Compiler)
+param(
+    [Parameter(Mandatory)][string]$Compiler,
+    # A rattle-arm64 that makes the executables, in folders of their own.
+    [string]$BackEnd
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/Tools.ps1"
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
-$root = "$PSScriptRoot/build/native/tests"
-$built = & "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/tests/words.rt" -Compiler $Compiler -Directory "$root/words"
+$making = @{ Compiler = $Compiler }
+if ($BackEnd) { $making.BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path }
+$root = "$PSScriptRoot/build/native/tests$(if ($BackEnd) { '-arm64' })"
+$built = & "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/tests/words.rt" @making -Directory "$root/words"
 $said = (& $built.Executable) -join "`n"
 $status = $LASTEXITCODE
 # Words that are as frequent come in the order of `sort`, reversed.
@@ -18,7 +24,7 @@ if ($status -ne 0 -or $said -cne $expected) { throw "words returned $status and 
 foreach ($file in Get-ChildItem "$PSScriptRoot/native/tests/*.rt" | Where-Object Name -ne 'words.rt') {
     $wanted = ([IO.File]::ReadAllLines($file.FullName)[0] -replace '^//= ','')
     $failed = $false
-    $said = try { & "$PSScriptRoot/BuildNative.ps1" $file.FullName -Compiler $Compiler -Directory "$root/$($file.BaseName)" 6>&1 } catch { $failed = $true; "$_" }
+    $said = try { & "$PSScriptRoot/BuildNative.ps1" $file.FullName @making -Directory "$root/$($file.BaseName)" 6>&1 } catch { $failed = $true; "$_" }
     # The messages came before the exception, so ask the compiler once more.
     Push-Location "$PSScriptRoot/.."
     try { $text = (& $Compiler ([IO.Path]::GetRelativePath($PWD.Path, "$root/$($file.BaseName)/manifest.txt").Replace('\','/')) ([IO.Path]::GetRelativePath($PWD.Path, "$root/$($file.BaseName)/mir").Replace('\','/')) 2>&1) -join "`n" }
