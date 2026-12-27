@@ -3,7 +3,7 @@
 //!
 //! All terms here are closed. `NONE` is one that has no value.
 
-use crate::{finish, graph};
+use crate::{causes, finish, graph};
 use crate::session::Session;
 use crate::table::NONE;
 use crate::terms::members::{applied, counts};
@@ -113,6 +113,13 @@ impl<'a> Session<'a> {
         graph::explore(s, &mut self.parts.lender, record);
         let (id, arguments) = s.name_callee(callee);
         (arguments.len == 0).then_some(id)
+    }
+
+    /// The name of a function that `request` has no copy of, and what may be why.
+    pub fn uncopied(&self, callee: TermId) -> Option<(&'a str, &'static str)> {
+        let terms = &self.parts.specializer.b.terms;
+        let function = self.parts.lender.function(terms.items.item(terms.known(callee).payload))?;
+        Some((function.name.as_str(), causes::unspecialized(&function.body?.get()).reason))
     }
 
     /// The shapes of a callee's parameters, and of its result.

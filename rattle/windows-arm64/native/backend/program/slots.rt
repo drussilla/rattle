@@ -36,9 +36,9 @@ impl<'a> Program<'a> {
         let terms = session.close(generics);
         for wanted in slots.wanted() {
             match self.resolve_one(session, &terms, wanted) {
-                Some(target) => found.push(target),
-                None => {
-                    self.refuse(name, "it uses a type, a trait's method or a generic function that isn't known here");
+                Ok(target) => found.push(target),
+                Err(why) => {
+                    self.refuse(name, &why);
                     found.push((Symbol::Static(ItemId::input_bounds()), 0));
                 }
             }
@@ -46,22 +46,26 @@ impl<'a> Program<'a> {
         found
     }
 
-    fn resolve_one(&mut self, session: &mut Session<'a>, terms: &[TermId], wanted: &Wanted) -> Option<(Symbol, u64)> {
-        match wanted {
+    fn resolve_one(&mut self, session: &mut Session<'a>, terms: &[TermId], wanted: &Wanted) -> Result<(Symbol, u64), String> {
+        let unknown = || String::from("it uses a type or a trait's method that isn't known here");
+        let callee = match wanted {
             Wanted::Term(term) | Wanted::Vtable(term) => {
-                let term = *terms.get(*term as usize)?;
-                (term != flat_ir::NONE).then_some((table(term), 0))
+                let term = terms.get(*term as usize).copied().filter(|it| *it != flat_ir::NONE);
+                return term.map(|it| (table(it), 0)).ok_or_else(unknown);
             }
             Wanted::Callee(id, arguments) => {
-                let callee = session.callee(*id, &pick(terms, arguments)?)?;
-                self.descriptor_of(session, callee)
+                pick(terms, arguments).and_then(|it| session.callee(*id, &it))
             }
             Wanted::Method(witness, index, arguments) => {
-                let witness = *terms.get(*witness as usize)?;
-                let callee = session.method(witness, *index, &pick(terms, arguments)?)?;
-                self.descriptor_of(session, callee)
+                let witness = terms.get(*witness as usize).copied();
+                witness.zip(pick(terms, arguments)).and_then(|(it, others)| session.method(it, *index, &others))
             }
-        }
+        };
+        let callee = callee.ok_or_else(unknown)?;
+        self.descriptor_of(session, callee).ok_or_else(|| match session.uncopied(callee) {
+            Some((name, why)) => format!("it uses {}, which is only known for any type, since {}", name, why),
+            None => unknown(),
+        })
     }
 
     fn descriptor_of(&mut self, session: &mut Session<'a>, callee: TermId) -> Option<(Symbol, u64)> {

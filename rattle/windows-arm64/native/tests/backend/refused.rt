@@ -1,5 +1,5 @@
-//! What this back end refuses: a `dyn` that becomes one of its supertrait, and one that a method takes by value, and
-//! a vector of over 128 bytes.
+//! What this back end refuses: a `dyn` that becomes one of its supertrait, and one that a method takes by value, a
+//! vector of over 128 bytes, and a pointer to a generic function that does what is refused.
 #![dialect(Rust)]
 
 use std::simd::prelude::*;
@@ -29,7 +29,14 @@ fn eat(it: Box<dyn High>) -> u32 { it.high() }
 #[inline(never)]
 fn wide(it: &[u8; 32]) -> i64 { u8x32::from_array(*it).cast::<i64>().to_array()[7] }
 
+#[inline(never)]
+fn rise<T: High>(it: &T) -> u32 {
+    let high: &dyn High = it;
+    up(high).low() + { let low: &dyn Low = high; low.low() }
+}
+
 fn main() {
+    let risen = std::hint::black_box(rise::<u32> as fn(&u32) -> u32);
     let hidden = std::hint::black_box(wide as fn(&[u8; 32]) -> i64);
-    println!("{} {} {}", up(&5u32).low(), eat(Box::new(6u32)), hidden(&[1; 32]));
+    println!("{} {} {} {}", up(&5u32).low(), eat(Box::new(6u32)), hidden(&[1; 32]), risen(&4));
 }

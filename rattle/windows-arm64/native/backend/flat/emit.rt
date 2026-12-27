@@ -185,6 +185,7 @@ impl<'a> Emitter<'a> {
                 keep(self.out, home, result);
             }
             Kind::Barrier if op.c == PAUSES => control::pause(self.out),
+            Kind::Barrier if op.c == control::FENCES => control::fence(self.out),
             Kind::Call | Kind::Return => frame::leave(self, *op, position),
             Kind::Jump => self.out.jump(ALWAYS, op.c),
             Kind::Unreachable => self.stop(position),

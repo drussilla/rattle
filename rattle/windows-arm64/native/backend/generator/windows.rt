@@ -1,0 +1,71 @@
+//! What a generated program should do, from the interpreter, and the same program for Windows.
+
+use crate::generator::{Generator, WORD};
+use crate::program::{Fixed, Program};
+use base::ItemId;
+use interpreter::{Options, Outcome};
+use mir::Operand::{Constant, Copy};
+use mir::{Intrinsic, List, Rvalue, SystemCall, Term, Ty};
+
+/// What it prints, and its status. That is `None` if it aborts.
+pub fn expected(program: &Program) -> Option<(Vec<u8>, Option<u8>)> {
+    let mut loaded = interpreter::Program::new(limits::CompilationConfig::default());
+    loaded.set_any_trait(Fixed::Sample.id());
+    for (id, declaration) in &program.declarations {
+        loaded.add_declaration(*id, declaration.clone());
+    }
+    for (id, function) in &program.functions {
+        let name = format!("{}", id.to_bits());
+        if *id == Fixed::Abort.id() {
+            loaded.add_function(Fixed::Overflow.id(), &name, function.clone());
+        } else if *id != Fixed::Overflow.id() {
+            loaded.add_function(*id, &name, function.clone());
+        }
+    }
+    let run = loaded.run(Fixed::Main.id(), &[], &Options::new());
+    let status = match run.outcome() {
+        Outcome::Returned(status) => Some((status & 0xFF) as u8),
+        Outcome::Aborted(_) => None,
+        _ => return None,
+    };
+    Some((run.stdout().to_vec(), status))
+}
+
+/// It prints with Windows's own calls, and `main` gets the id that a crate's `main` has.
+pub fn for_windows(program: &mut Program, main: ItemId) {
+    program.functions.retain(|it| it.0 != Fixed::Print.id());
+    for it in &mut program.functions {
+        if it.0 == Fixed::Main.id() {
+            it.0 = main;
+        }
+    }
+    let mut generator = Generator::new(0);
+    generator.windows_print();
+    program.functions.append(&mut generator.program.functions);
+}
+
+impl Generator {
+    fn windows_print(&mut self) {
+        let (unit, word) = (self.scalar(Ty::Unit), self.scalar(WORD));
+        self.begin_item(0, 0);
+        self.begin_body(&[word, word], unit);
+        let pair_ty = Ty::Term(self.add_term(Term::FixedArray(WORD, 2)));
+        let pair = self.compute(pair_ty, Rvalue::Construct(pair_ty, 0, List::new(&[Copy(0), Copy(1)])));
+        let buffer = self.open_storage();
+        self.store(Copy(buffer), pair_ty, pair);
+        let done = self.open_storage();
+        let console = self.intrinsic(
+            Ty::Usize,
+            Intrinsic::SystemCall(SystemCall::new(b"kernel32!GetStdHandle")),
+            &[Constant(Ty::Usize, 0xFFFF_FFF5)],
+        );
+        self.intrinsic(
+            Ty::Isize,
+            Intrinsic::SystemCall(SystemCall::new(b"kernel32!WriteFile")),
+            &[console, Copy(buffer), Constant(Ty::Usize, 16), Copy(done), Constant(Ty::Usize, 0)],
+        );
+        self.close_storage(done, WORD);
+        self.close_storage(buffer, pair_ty);
+        self.end_body(Fixed::Print.id(), Constant(Ty::Unit, 0));
+    }
+}

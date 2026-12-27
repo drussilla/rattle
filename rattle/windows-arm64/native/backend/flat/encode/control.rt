@@ -40,6 +40,14 @@ pub fn pause(out: &mut Encoder) {
     out.word(0xD503_203F);
 }
 
+/// What a barrier has as `c` if it orders all accesses before it and after it.
+pub const FENCES: u32 = 2;
+
+#[inline(always)]
+pub fn fence(out: &mut Encoder) {
+    out.word(0xD503_3BBF);
+}
+
 #[inline(always)]
 pub fn trap(out: &mut Encoder) {
     out.word(0xD420_0020);

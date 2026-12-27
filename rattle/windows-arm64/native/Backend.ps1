@@ -16,6 +16,10 @@ function New-WindowsBackend([string]$Destination) {
     }
     foreach ($it in (Read-Sources "$upstream/passes/quick-specialize/src").GetEnumerator()) { $files["specializer/$($it.Key)"] = $it.Value }
     foreach ($it in (Read-Sources "$upstream/codegen/quick/ir/src").GetEnumerator()) { $files["ir/$($it.Key)"] = $it.Value }
+    # Upstream's generator of programs is for a test. What builds and checks them for Linux is left out.
+    foreach ($it in (Read-Sources "$upstream/codegen/baseline/tests/programs/src").GetEnumerator()) {
+        if ($it.Key -cnotmatch '^(build|check)\.rt$') { $files["generator/$($it.Key)"] = $it.Value }
+    }
     foreach ($it in (Read-Sources "$PSScriptRoot/backend").GetEnumerator()) {
         if ($files.Contains($it.Key)) { throw "Both have $($it.Key)." }
         $files[$it.Key] = $it.Value
@@ -25,6 +29,7 @@ function New-WindowsBackend([string]$Destination) {
         Edit-Flat "$Destination/flat"
         Edit-Statics "$Destination/x64_backend"
         Edit-Specializer "$Destination/specializer"
+        Edit-Generator "$Destination/generator/lib.rt"
     }
 
     $codegen = 'compiler/backend/codegen'
@@ -40,6 +45,7 @@ function New-WindowsBackend([string]$Destination) {
             'windows/x64_backend' = "$Destination/x64_backend/lib.rt"
             'windows/mid' = "$Destination/mid/lib.rt"
             'windows/program' = "$Destination/program/lib.rt"
+            'windows/generator' = "$Destination/generator/lib.rt"
         }
         # Only what their code uses, without what is for proofs or for x86-64.
         Dependencies = @{
@@ -53,6 +59,7 @@ function New-WindowsBackend([string]$Destination) {
             'windows/x64_backend' = @('windows/tables','compiler/backend/abi/layout','compiler/backend/object','compiler/base',
                 'compiler/base/stack','compiler/limits','compiler/mir','library/std')
             'windows/mid' = @('library/std')
+            'windows/generator' = @('compiler/base','compiler/interpreter','compiler/limits','compiler/mir','library/std')
             'windows/image' = @('library/std')
             "${codegen}/quick/ir:flat_ir" = @('library/std')
             'windows/encoder' = @("${codegen}/quick/ir:flat_ir","${passes}/quick-specialize:specializer",
@@ -100,6 +107,14 @@ function Edit-Flat([string]$Flat) {
     Edit-Text "$Flat/scalars/intrinsics.rt" '([ANY; 6], l.arguments.len())' '([ANY; 8], l.arguments.len())'
     Edit-Text "$Flat/scalars/intrinsics.rt" 'index >= 6' 'index >= 8'
     Edit-Text "$Flat/scalars/retrying.rt" '[Value; 6]' '[Value; 8]'
+    # No other generator takes over for a fence.
+    Edit-Text "$Flat/scalars/intrinsics.rt" "        Intrinsic::Offset =>" @'
+        Intrinsic::Fence => {
+            l.b.push(marker(Kind::Barrier, crate::encode::control::FENCES, 0));
+            ANY
+        }
+        Intrinsic::Offset =>
+'@
     # The message of an abort says which kind it is.
     Edit-Text "$Flat/calls.rt" @'
     match kind {
@@ -166,4 +181,11 @@ function Edit-Specializer([string]$Crate) {
     Edit-Text "$Crate/session.rt" "pub use written::Written;`n" "pub use closed::Members;`npub use written::Written;`n"
     Edit-Text "$Crate/terms.rt" "mod make;`n" "mod make;`npub(crate) mod members;`n"
     Edit-Text "$Crate/lib.rt" 'pub use session::{Idle, Reason, Session, Written, causes};' 'pub use session::{Idle, Members, Reason, Session, Written, causes};'
+}
+
+function Edit-Generator([string]$File) {
+    Edit-Text $File "mod build;`nmod check;`n" ''
+    Edit-Text $File "mod vectors;`n" "mod vectors;`nmod windows;`n"
+    Edit-Text $File "pub use build::{Backend, Unbuilt, executable};`npub use check::{Sample, descent, interpret, is_tested, orderings, samples, save};`n" ''
+    Edit-Text $File "pub use scopes::FIRST_SCOPE_SEED;`n" "pub use scopes::FIRST_SCOPE_SEED;`npub use windows::{expected, for_windows};`n"
 }

@@ -148,7 +148,10 @@ impl<'a> Program<'a> {
     }
 
     fn refuse(&mut self, who: &str, why: &str) {
-        self.problems.push(format!("{}: {}", who, why));
+        let problem = format!("{}: {}", who, why);
+        if !self.problems.contains(&problem) {
+            self.problems.push(problem);
+        }
     }
 
     fn define(&mut self, session: &mut Session<'a>, symbol: Symbol, by: &str) {
@@ -168,6 +171,8 @@ impl<'a> Program<'a> {
 
     fn define_function(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
         let Some(found) = self.library.function(id) else {
+            // It may be an instance that was refused.
+            if !self.problems.is_empty() { return }
             return self.refuse(by, "it calls a function that isn't there");
         };
         let Some(body) = found.body else {

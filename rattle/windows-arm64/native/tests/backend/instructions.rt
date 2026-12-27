@@ -564,6 +564,8 @@ fn leaving(it: &mut Printer) {
     it.is("ret");
     control::pause(&mut it.out);
     it.is("yield");
+    control::fence(&mut it.out);
+    it.is("dmb ish");
     control::trap(&mut it.out);
     it.is("brk #1");
     control::call_register(&mut it.out, 9);

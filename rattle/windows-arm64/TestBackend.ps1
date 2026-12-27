@@ -122,7 +122,8 @@ function Test-Refused {
     if ($built) { throw 'It was built.' }
     $said = [IO.File]::ReadAllText("$root/refused.log")
     $upcast = 'it upcasts a `dyn`, or moves out of one'
-    $reasons = @{ up=$upcast; eat=$upcast; wide='it has no code for one of its operations on vectors' }
+    $reasons = @{ up=$upcast; eat=$upcast; wide='it has no code for one of its operations on vectors'
+        rise='it uses [^ ]*, which is only known for any type, since it opens or upcasts a `dyn`' }
     foreach ($name in $reasons.Keys) {
         if ($said -cnotmatch "error: refused::$name[^ ]*: $($reasons[$name])") { throw "It says nothing of ${name}:`n$said" }
     }
@@ -143,6 +144,42 @@ function Test-Aborts {
     "$($ways.Count) ways to end are right"
 }
 
+# Programs from upstream's generator do what the interpreter says. With these seeds, few have what the back end refuses.
+function Test-Generated {
+    $built = & "$PSScriptRoot/BuildNative.ps1" "$tests/generated.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) `
+        -Crate 'windows/program','windows/generator','compiler/backend/codegen','compiler/encoding','compiler/base' -Directory "$root/generated" 6>"$root/generated.log"
+    $folder = "$root/generated/programs"
+    if (Test-Path $folder) { Remove-Item $folder -Recurse }
+    [void][IO.Directory]::CreateDirectory($folder)
+    $made = 0..3 | ForEach-Object -ThrottleLimit 4 -Parallel {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $program, $folder = $using:built.Executable, $using:folder
+        $mir = "$using:root/generated/mir"
+        $said = @(& $program $folder (1000000000 + 80 * $_) 80 "$mir/core.mir" "$mir/os.mir" 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -ne 0) { "FAILED: it returned $LASTEXITCODE after: $($said | Select-Object -Last 1)" }
+        foreach ($line in $said) {
+            $seed, $what = $line -split ' ', 2
+            if ($what -cne 'built') { $line; continue }
+            $start = [Diagnostics.ProcessStartInfo]@{ FileName="$folder/$seed.exe"; RedirectStandardOutput=$true; RedirectStandardError=$true }
+            $run = [Diagnostics.Process]::Start($start)
+            $message, $bytes = $run.StandardError.ReadToEndAsync(), [IO.MemoryStream]::new()
+            $copied = $run.StandardOutput.BaseStream.CopyToAsync($bytes)
+            if (!$run.WaitForExit(20000)) { $run.Kill(); "FAILED: $seed doesn't end"; continue }
+            [void]$copied.Wait()
+            # The file has the output and then the status, or 255 and 0 if the program is aborted.
+            $wanted = [IO.File]::ReadAllBytes("$folder/$seed.out")
+            if ($wanted.Length % 16 -eq 2) { $ends = $run.ExitCode -in 132,139 } else { $ends = $run.ExitCode -eq $wanted[-1] }
+            $printed = [Convert]::ToHexString($bytes.ToArray())
+            $right = [Convert]::ToHexString($wanted, 0, $wanted.Length - $wanted.Length % 16)
+            if ($ends -and $printed -ceq $right) { 'same' } else { "FAILED: $seed returned $($run.ExitCode) and printed $($bytes.Length) bytes: $($message.Result)" }
+        }
+    }
+    $wrong, $same = @($made -cmatch '^FAILED|interpreter$'), @($made -ceq 'same').Count
+    if ($wrong) { throw "$($wrong.Count) differ:`n$($wrong | Select-Object -First 20 | Join-String -Separator "`n")" }
+    if ($same -lt 290) { throw "Only $same of 320 were built:`n$($made -cne 'same' | Select-Object -First 20 | Join-String -Separator "`n")" }
+    "$same of 320 programs do what the interpreter says, and the others are refused"
+}
+
 # rattle-arm64 itself, built by -BackEnd or by mir-native if that wasn't given.
 function Get-BackEnd {
     if ($BackEnd) { return (Resolve-Path -LiteralPath $BackEnd).Path }
@@ -158,7 +195,7 @@ function Get-BackEnd {
 $backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding'
 
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
-    refused = { Test-Refused }; aborts = { Test-Aborts } }
+    refused = { Test-Refused }; aborts = { Test-Aborts }; generated = { Test-Generated } }
 foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads','vectors') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)

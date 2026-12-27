@@ -1,0 +1,70 @@
+//! `generated FOLDER FIRST COUNT FILE..` makes programs from upstream's generator, which take many turns through
+//! the language. For each seed it writes the executable, and what the interpreter says that it does. The files
+//! are the MIR of `core` and `os`.
+
+use base::{ItemId, Name};
+use codegen::{Named, Unit};
+
+fn fail(text: &str) -> ! {
+    eprintln!("{}", text);
+    std::process::exit(1)
+}
+
+fn read_units(path: &str, units: &mut Vec<Unit>) {
+    let Ok(bytes) = std::fs::read(path) else { fail(&format!("{} can't be read", path)) };
+    let mut rest = bytes.as_slice();
+    while let Some((size, after)) = rest.split_first_chunk::<8>() {
+        let (own, others) = after.split_at(u64::from_le_bytes(*size) as usize);
+        match encoding::from_bytes::<Unit>(own) {
+            Ok(unit) => units.push(unit),
+            Err(_) => fail(&format!("{} is not MIR", path)),
+        }
+        rest = others;
+    }
+}
+
+fn unit_of(program: generator::Program) -> Unit {
+    let name = |id: ItemId| Name::new(&format!("{}", id.to_bits()));
+    let generator::Program { functions, declarations } = program;
+    Unit::new(
+        functions.into_iter().map(|it| Named::new(it.0, name(it.0), it.1)).collect(),
+        declarations.into_iter().map(|it| Named::new(it.0, name(it.0), it.1)).collect(),
+    )
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 4 {
+        fail("usage: generated FOLDER FIRST COUNT FILE..");
+    }
+    let (Ok(first), Ok(count)) = (args[1].parse::<u64>(), args[2].parse::<u64>()) else { fail("not a number") };
+    let mut units = Vec::new();
+    for path in &args[3..] {
+        read_units(path.as_str(), &mut units);
+    }
+    let main = ItemId::root("generated").child("main");
+    for seed in first..first + count {
+        let mut program = generator::generate(seed);
+        let Some((mut output, status)) = generator::expected(&program) else {
+            println!("{} faults in the interpreter", seed);
+            continue;
+        };
+        generator::for_windows(&mut program, main);
+        units.push(unit_of(program));
+        let built = program::build(&units, "generated");
+        units.pop();
+        match built {
+            Ok(bytes) => {
+                // The status comes last. An aborted program has 255 there and one more byte.
+                output.push(status.unwrap_or(255));
+                if status.is_none() { output.push(0); }
+                let path = format!("{}/{}", args[0], seed);
+                if std::fs::write(&format!("{}.exe", path), &bytes).is_err() || std::fs::write(&format!("{}.out", path), &output).is_err() {
+                    fail(&format!("{} can't be written", path));
+                }
+                println!("{} built", seed);
+            }
+            Err(error) => println!("{} refused: {}", seed, error.replace("\n", "; ")),
+        }
+    }
+}
