@@ -113,6 +113,56 @@ enum Answer<T> { Known(u8), Other(T) }
 fn value_of(it: Answer<Never>) -> u8 { match it { Answer::Known(value) => value, Answer::Other(_) => 1 } }
 fn main() -> u8 { value_of(Answer::Known(42)) }
 "@
+# The variants share their storage, in memory, in constants and in other types.
+Test-Program enumStorage -Runtime -Source @'
+enum Inner { Small(u8), Wide(u64, u16) }
+enum Shape { Empty, Bytes([u8; 40]), Words(u64, u64, u64, u64), Nested(Inner, u32), Large(u128) }
+struct Named { before: u8, shape: Shape, after: u16 }
+static SHAPES: [Shape; 6] = [
+    Shape::Empty, Shape::Bytes([3; 40]), Shape::Words(1, 2, 3, 4),
+    Shape::Nested(Inner::Small(5), 6), Shape::Nested(Inner::Wide(7, 8), 9), Shape::Large(10),
+];
+static NAMED: Named = Named { before: 11, shape: Shape::Nested(Inner::Small(12), 13), after: 14 };
+fn inner(it: &Inner) -> u64 { match it { Inner::Small(a) => *a as u64, Inner::Wide(a, b) => *a * 100 + (*b as u64) } }
+fn sum(it: &Shape) -> u64 {
+    match it {
+        Shape::Empty => 1,
+        Shape::Bytes(all) => (all[0] as u64) + (all[39] as u64),
+        Shape::Words(a, b, c, d) => *a * 1000 + *b * 100 + *c * 10 + *d,
+        Shape::Nested(part, more) => inner(part) * 10 + (*more as u64),
+        Shape::Large(all) => *all as u64,
+    }
+}
+fn pass(it: Shape) -> Shape { it }
+fn change(it: &mut Shape) {
+    match it {
+        Shape::Words(_, _, _, d) => { *d = 9; }
+        Shape::Nested(part, _) => { *part = Inner::Wide(1, 2); }
+        _ => { *it = Shape::Words(4, 3, 2, 1); }
+    }
+}
+fn main() -> u8 {
+    if core::ptr::size_of::<Inner>() > 24 { return 1; }
+    if core::ptr::size_of::<Shape>() > 64 { return 2; }
+    let expected: [u64; 6] = [1, 6, 1234, 56, 7089, 10];
+    let mut i = 0usize;
+    while i < 6 { if sum(&SHAPES[i]) != expected[i] { return 3 + (i as u8); } i += 1; }
+    if NAMED.before != 11 || NAMED.after != 14 || sum(&NAMED.shape) != 133 { return 10; }
+    let mut named = Named { before: 1, shape: pass(Shape::Nested(Inner::Small(2), 3)), after: 4 };
+    if sum(&named.shape) != 23 { return 11; }
+    change(&mut named.shape);
+    if sum(&named.shape) != 1023 || named.before != 1 || named.after != 4 { return 12; }
+    let mut words = pass(Shape::Words(1, 2, 3, 4));
+    change(&mut words);
+    if sum(&words) != 1239 { return 13; }
+    let mut empty = pass(Shape::Empty);
+    change(&mut empty);
+    if sum(&empty) != 4321 { return 14; }
+    let Shape::Large(all) = pass(Shape::Large(1u128 << 100)) else { return 15; };
+    if all != 1u128 << 100 { return 16; }
+    42
+}
+'@
 # A closure that is called twice needs the built-in FnOnce for its last call.
 Test-Program closureOnce -Runtime -Source @"
 fn once<F: FnOnce(u8) -> u8 + Drop>(f: F) -> u8 { f(2) }

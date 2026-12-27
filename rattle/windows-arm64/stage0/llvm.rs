@@ -1,6 +1,7 @@
 //! Windows ARM64 stage 0. Input is the closed, prefix-encoded MIR subset
 //! selected by LLVM.antt. No Rattle source or user identifiers reach LLVM.
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     env, fmt, fs,
     process::ExitCode,
@@ -192,9 +193,76 @@ struct Module {
     signatures: BTreeMap<usize, Signature>,
     intrinsics: BTreeSet<String>,
     imports: BTreeMap<usize, &'static str>,
+    measured: RefCell<BTreeMap<usize, (usize, usize)>>,
 }
 
+// An enum is an array of words. The first starts with the tag, and the fields of
+// the variants share the rest. An array has no padding, so a copy of the enum as a
+// value keeps each byte. `%s1v2` is how variant 2 of `%s1` uses that storage.
 impl Module {
+    fn is_enum(&self, t: &Ty) -> bool {
+        matches!(t, Named(id) if self.structs.get(id).is_some_and(|it| it.len() > 1))
+    }
+    // Where the last field ends, and the largest alignment.
+    fn extent(&self, start: usize, fields: &[Ty]) -> Result<(usize, usize)> {
+        let (mut end, mut most) = (start, 1);
+        for field in fields {
+            let (size, align) = self.measure(field)?;
+            end = end.next_multiple_of(align).checked_add(size).ok_or("the type is too large")?;
+            most = most.max(align);
+        }
+        Ok((end, most))
+    }
+    // The size and alignment, as in LLVM's data layout for ARM64 Windows.
+    fn measure(&self, t: &Ty) -> Result<(usize, usize)> {
+        Ok(match t {
+            Unit | Never => (0, 1),
+            Bool => (1, 1),
+            F32 => (4, 4),
+            Ptr => (8, 8),
+            Int(w, _) => (w / 8, w / 8),
+            Array(n, elem) => {
+                let (size, align) = self.measure(elem)?;
+                (size.checked_mul(*n).ok_or("the type is too large")?, align)
+            }
+            Named(id) => {
+                if let Some(known) = self.measured.borrow().get(id) {
+                    return Ok(*known);
+                }
+                let variants = self.structs.get(id).ok_or_else(|| format!("unknown aggregate {t}"))?;
+                let is_enum = self.is_enum(t);
+                let (mut size, mut align) = if is_enum { (4, 4) } else { (0, 1) };
+                for fields in variants {
+                    let (end, most) = self.extent(if is_enum { 4 } else { 0 }, fields)?;
+                    size = size.max(end);
+                    align = align.max(most);
+                }
+                let result = (size.next_multiple_of(align), align);
+                self.measured.borrow_mut().insert(*id, result);
+                result
+            }
+        })
+    }
+    fn type_definitions(&self) -> Result<String> {
+        let mut text = String::new();
+        for (id, variants) in &self.structs {
+            if !self.is_enum(&Named(*id)) {
+                let fields: Vec<_> = variants.iter().flatten().map(Ty::to_string).collect();
+                text += &format!("%s{id} = type {{ {} }}\n", fields.join(", "));
+                continue;
+            }
+            let (size, align) = self.measure(&Named(*id))?;
+            text += &format!("%s{id} = type {{ [{} x i{}] }}\n", size / align, align * 8);
+            for (variant, fields) in variants.iter().enumerate() {
+                // The empty array gives each variant the alignment of the whole.
+                let mut parts = vec![format!("[0 x i{}]", align * 8), "i32".to_owned()];
+                parts.extend(fields.iter().map(Ty::to_string));
+                parts.push(format!("[{} x i8]", size - self.extent(4, fields)?.0));
+                text += &format!("%s{id}v{variant} = type {{ {} }}\n", parts.join(", "));
+            }
+        }
+        Ok(text)
+    }
     // Match stage0/std/lib.rt and runtime.c. The host ABI uses only pointers,
     // 32-bit counts and 64-bit sizes and offsets. Never use a source symbol here.
     fn import(&mut self, id: usize, slot: usize) -> Result<()> {
@@ -282,16 +350,7 @@ fn lower(input: &str) -> Result<String> {
         "target triple = \"aarch64-w64-windows-gnu\"\n\
         declare dllimport void @ExitProcess(i32) noreturn\n",
     );
-    for (id, variants) in &module.structs {
-        // Private tagged representation. All fields are zero-initialized
-        // before filling the selected payload, including inactive fields.
-        let mut fields = Vec::new();
-        if variants.len() > 1 {
-            fields.push("i32".to_owned());
-        }
-        fields.extend(variants.iter().flatten().map(Ty::to_string));
-        ir += &format!("%s{id} = type {{ {} }}\n", fields.join(", "));
-    }
+    ir += &module.type_definitions()?;
     ir += &module.globals;
     // Calls and function address expressions enqueue their targets. Remove
     // each body before traversing it so recursive calls cannot re-emit it.
@@ -409,7 +468,8 @@ impl<'m, 'a> Function<'m, 'a> {
             op => Err(format!("expected operand, got {op:?}")),
         }
     }
-    // Field count, first LLVM field and whether the aggregate has a tag.
+    // Field count, first LLVM field and whether the aggregate has a tag. The fields
+    // of an enum are those of `view`.
     fn layout(&self, t: &Ty, variant: usize) -> Result<(usize, usize, bool)> {
         match t {
             Named(id) => {
@@ -420,9 +480,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     .ok_or_else(|| format!("unknown aggregate {t}"))?;
                 let fields = variants.get(variant).ok_or("invalid variant")?;
                 let tagged = variants.len() > 1;
-                let start =
-                    usize::from(tagged) + variants[..variant].iter().map(Vec::len).sum::<usize>();
-                Ok((fields.len(), start, tagged))
+                Ok((fields.len(), if tagged { 2 } else { 0 }, tagged))
             }
             Array(n, _) if variant == 0 => Ok((*n, 0, false)),
             _ => Err(format!("invalid aggregate {t}")),
@@ -437,6 +495,17 @@ impl<'m, 'a> Function<'m, 'a> {
             _ => return Err("invalid field type".into()),
         };
         Ok((ty, start + i))
+    }
+    // The type that has the fields of a variant.
+    fn view(&self, t: &Ty, variant: usize) -> String {
+        if self.module.is_enum(t) { format!("{t}v{variant}") } else { t.to_string() }
+    }
+    // Memory for an enum's value while its fields are read or written.
+    fn slot(&mut self, x: &Value) -> String {
+        let slot = format!("%{}", self.fresh());
+        self.entry += &format!("  {slot} = alloca {}\n", x.0);
+        self.code += &format!("  store {x}, ptr {slot}\n");
+        slot
     }
     // A place carries its pointee type, even though LLVM pointers are opaque.
     fn place(&mut self) -> Result<(Ty, String)> {
@@ -453,7 +522,8 @@ impl<'m, 'a> Function<'m, 'a> {
             "field" => {
                 let (t, p) = self.place()?;
                 let (field, i) = self.field(&t, variant, i)?;
-                let ptr = self.temp(format!("getelementptr {t}, ptr {p}, i32 0, i32 {i}"));
+                let view = self.view(&t, variant);
+                let ptr = self.temp(format!("getelementptr {view}, ptr {p}, i32 0, i32 {i}"));
                 Ok((field, ptr))
             }
             "element" => {
@@ -703,7 +773,9 @@ impl<'m, 'a> Function<'m, 'a> {
             "variant_of" => {
                 let x = self.operand()?;
                 let tag = if self.layout(&x.0, 0)?.2 {
-                    self.temp(format!("extractvalue {x}, 0"))
+                    let bits = self.module.measure(&x.0)?.1 * 8;
+                    let word = self.temp(format!("extractvalue {x}, 0, 0"));
+                    self.resize(&Value(Int(bits, false), word), &Int(32, false))?
                 } else {
                     "0".into()
                 };
@@ -715,7 +787,19 @@ impl<'m, 'a> Function<'m, 'a> {
                 require!(n == count, "incorrect field count for {t}");
                 let mut agg = String::from("zeroinitializer");
                 if tagged {
-                    agg = self.temp(format!("insertvalue {t} {agg}, i32 {variant}, 0"));
+                    // Bytes that this variant doesn't use are zero.
+                    let slot = self.slot(&Value(t.clone(), agg));
+                    self.code += &format!("  store i32 {variant}, ptr {slot}\n");
+                    let view = self.view(&t, variant);
+                    for field in 0..n {
+                        let x = self.operand()?;
+                        let (expected, i) = self.field(&t, variant, field)?;
+                        x.0.check(&expected)?;
+                        let p = self.temp(format!("getelementptr {view}, ptr {slot}, i32 0, i32 {i}"));
+                        self.code += &format!("  store {x}, ptr {p}\n");
+                    }
+                    let v = self.temp(format!("load {t}, ptr {slot}"));
+                    return Ok(Value(t, v));
                 }
                 for field in 0..n {
                     let x = self.operand()?;
@@ -728,6 +812,13 @@ impl<'m, 'a> Function<'m, 'a> {
             "extract" => {
                 let x = self.operand()?;
                 let (t, n) = self.field(&x.0, variant, n)?;
+                if self.module.is_enum(&x.0) {
+                    let slot = self.slot(&x);
+                    let view = self.view(&x.0, variant);
+                    let p = self.temp(format!("getelementptr {view}, ptr {slot}, i32 0, i32 {n}"));
+                    let v = self.temp(format!("load {t}, ptr {p}"));
+                    return Ok(Value(t, v));
+                }
                 Ok(Value(t, self.temp(format!("extractvalue {x}, {n}"))))
             }
             "bit_cast" => {
