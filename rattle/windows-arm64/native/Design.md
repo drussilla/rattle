@@ -255,11 +255,11 @@ Each part is first tested with a known one on the other side.
    self-build: open, read, write, close and status. `SelfBuild.ps1` passes.
 2. **The rest that `linux.c` had.** Done. Test 1 passes, and `linux.c` is deleted. A
    call that Windows doesn't have stops the build.
-3. **First program from the back end.** Encoder, allocation and emission for
+3. **First program from the back end.** Done. Encoder, allocation and emission for
    integers, memory, calls and branches, statics and the `.exe`. `hello` runs.
 4. **All of it.** Floats, vectors, 128 bits, atomics, tables, thunks, and the
    large variable that quick declines. Tests 2 to 5 pass.
-5. **Self-build.** Tests 6 to 8 pass, with `mir-native` making only the first
+5. **Self-build.** Done. Tests 6 to 8 pass, with `mir-native` making only the first
    back end. The compile time and code size are reported beside LLVM's.
 6. **From sources.** Stage 0 builds the first back end. Then `mir-native` is
    deleted, `BuildNative.ps1` calls neither `rustc` nor clang, and the documents
@@ -280,8 +280,21 @@ make it.
 - **Upstream's library changes.** Each file that we replace whole can fall
   behind. The build compares upstream's version with the hash of the one that
   ours was made from, and stops if it differs.
-- **Speed is not promised.** The code has registers and inlining, so it should
-  be well ahead of the 36 s without optimization, but nothing has been measured.
+- **Plain Rattle leaves more undefined than Rust.** `n as u8` has no meaning if `n`
+  doesn't fit, and sums may not overflow. LLVM happens to wrap, and this back end
+  doesn't always. Eight such casts in this port's own sources were wrong, and the
+  self-built back end made wrong code until they were fixed.
+
+## Results
+
+Measured on a laptop with 8 cores, on December 27, 2026. The compiler writes the
+MIR of all 42 crates, and LLVM's side is `mir-native` with clang's `-O1`.
+
+| | This back end | LLVM |
+|---|---|---|
+| MIR to `rattle_build.exe` | 1.5 s | 19 s |
+| Size of `rattle_build.exe` | 7.6 MB | 13.2 MB |
+| That compiler, on itself | 1.6 s | 2.3 s |
 
 ## Left to the builder
 

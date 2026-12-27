@@ -81,7 +81,7 @@ impl Status {
 }
 
 pub(super) fn handle_of(file: u32) -> usize {
-    if file <= 2 { calls::get_std_handle(file) } else { file.cast_signed() as isize as usize }
+    if file <= 2 { calls::get_std_handle(file) } else { (file.cast_signed() as isize).cast_unsigned() }
 }
 
 fn done(is_done: bool) -> Result<(), Code> {

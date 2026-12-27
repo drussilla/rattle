@@ -243,7 +243,7 @@ fn fill_in(code: &mut [u8], how: Link, from: u32, addresses: &Addresses, to: Pla
             if distance < -(1 << 25) || distance >= 1 << 25 {
                 return false;
             }
-            set(code, 0, distance as u32 & 0x3FF_FFFF);
+            set(code, 0, (distance & 0x3FF_FFFF) as u32);
         }
         Link::Address => {
             set(code, 0, page_bits(from, addresses.of(to)));
@@ -275,7 +275,7 @@ fn page_bits(from: u32, to: u32) -> u32 {
 /// Adds bits to an instruction, where it has zeros.
 fn set(code: &mut [u8], index: usize, bits: u32) {
     for byte in 0..4 {
-        code[index * 4 + byte] |= (bits >> (byte * 8)) as u8;
+        code[index * 4 + byte] |= (bits >> (byte * 8) & 0xFF) as u8;
     }
 }
 
@@ -297,8 +297,7 @@ fn relocations(pointers: &[Pointer], addresses: &Addresses) -> Vec<u8> {
         for index in first..first + count {
             // An entry of zero fills the block.
             let entry = if index < end { 0xA000 | places[index] % PAGE } else { 0 };
-            out.push(entry as u8);
-            out.push((entry >> 8) as u8);
+            out.extend_from_slice(&(entry as u16).to_le_bytes());
         }
         first = end;
     }
