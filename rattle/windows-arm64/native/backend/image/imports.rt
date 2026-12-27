@@ -1,0 +1,117 @@
+//! The functions that the executable takes from Windows's libraries.
+
+use crate::{fill, put_four};
+
+#[derive(Drop)]
+pub struct Imports {
+    names: Vec<(String, String)>,
+}
+
+/// Where the parts of the import tables are in the constants, and what still needs an address.
+#[derive(Drop)]
+pub struct Table {
+    pub start: u32,
+    pub directory_size: u32,
+    /// Those of the imports, in the order of their numbers.
+    pub slots: Vec<u32>,
+    pub first_slot: u32,
+    pub slots_size: u32,
+    /// Places of numbers that count from the constants, and have to count from the image.
+    offsets: Vec<u32>,
+}
+
+impl Imports {
+    pub fn new() -> Imports {
+        Imports { names: Vec::new() }
+    }
+
+    /// The number of an import.
+    pub fn find(&mut self, library: &str, name: &str) -> u32 {
+        for index in 0..self.names.len() {
+            let (own_library, own_name) = &self.names[index];
+            if own_name.as_str() == name && own_library.as_str() == library {
+                return index as u32;
+            }
+        }
+        self.names.push((String::from(library), String::from(name)));
+        self.names.len() as u32 - 1
+    }
+
+    /// Adds the tables. Their order doesn't depend on which import was found first.
+    pub fn lay(&self, out: &mut Vec<u8>) -> Table {
+        let count = self.names.len();
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by(|first, second| self.names[*first].cmp(&self.names[*second]));
+        let mut libraries: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        while start < count {
+            let library = &self.names[order[start]].0;
+            let mut end = start;
+            while end < count && self.names[order[end]].0 == *library {
+                end += 1;
+            }
+            libraries.push((start, end));
+            start = end;
+        }
+
+        fill(out, 8);
+        let start = out.len();
+        let directory = 20 * (libraries.len() + 1);
+        out.resize(start + directory, 0);
+        // Two equal lists of the names, each with a zero after a library's. Windows overwrites the
+        // second with the addresses.
+        fill(out, 8);
+        let size = 8 * (count + libraries.len());
+        let lists = out.len();
+        out.resize(lists + 2 * size, 0);
+        let mut table = Table {
+            start: start as u32,
+            directory_size: directory as u32,
+            slots: Vec::new(),
+            first_slot: (lists + size) as u32,
+            slots_size: size as u32,
+            offsets: Vec::new(),
+        };
+        table.slots.resize(count, 0);
+        for index in 0..libraries.len() {
+            let (first, end) = libraries[index];
+            let own = lists + 8 * (first + index);
+            for at in first..end {
+                let (list, slot) = (own + 8 * (at - first), own + size + 8 * (at - first));
+                table.slots[order[at]] = slot as u32;
+                fill(out, 2);
+                let name = out.len();
+                // A guess at the name's number in the library, which is zero.
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(self.names[order[at]].1.as_bytes());
+                out.push(0);
+                table.refer(out, list, name);
+                table.refer(out, slot, name);
+            }
+            let name = out.len();
+            out.extend_from_slice(self.names[order[first]].0.as_bytes());
+            out.extend_from_slice(b".dll\0");
+            let entry = start + 20 * index;
+            table.refer(out, entry, own);
+            table.refer(out, entry + 12, name);
+            table.refer(out, entry + 16, own + size);
+        }
+        table
+    }
+}
+
+impl Table {
+    fn refer(&mut self, out: &mut Vec<u8>, at: usize, to: usize) {
+        self.offsets.push(at as u32);
+        out[at..at + 4].copy_from_slice(&(to as u32).to_le_bytes());
+    }
+
+    /// The constants now have an address.
+    pub fn finish(&self, out: &mut Vec<u8>, constants: u32) {
+        for at in self.offsets.iter() {
+            let at = *at as usize;
+            let old = u32::from_le_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+            out[at..at + 4].copy_from_slice(&(old + constants).to_le_bytes());
+        }
+    }
+}

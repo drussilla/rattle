@@ -23,9 +23,11 @@ function New-WindowsBackend([string]$Destination) {
         Roots = @{
             "${codegen}/quick/ir:flat_ir" = "$Destination/ir/lib.rt"
             'windows/encoder' = "$Destination/flat/encoder.rt"
+            'windows/image' = "$Destination/image/lib.rt"
         }
         # Only what their code uses, without what is for proofs or for x86-64.
         Dependencies = @{
+            'windows/image' = @('library/std')
             "${codegen}/quick/ir:flat_ir" = @('library/std')
             'windows/encoder' = @("${codegen}/quick/ir:flat_ir","${passes}/quick-specialize:specializer",
                 'compiler/backend/object','compiler/limits','library/std')

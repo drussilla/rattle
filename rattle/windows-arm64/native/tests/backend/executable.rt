@@ -1,0 +1,99 @@
+//! Writes an executable by hand to the path that it gets: one that prints `hello` and ends with 12.
+
+use encoder::encode::memory::at;
+use encoder::encode::{Encoder, control, memory, words};
+use flat_ir::*;
+use image::{CODE, CONSTANTS, DATA, Image, LOCALS, Link, Place, ZEROS};
+use object::{Code, Field, Runtime, Symbol};
+
+fn main() {
+    let mut paths = std::env::args();
+    paths.next();
+    let Some(path) = paths.next() else {
+        panic!("no path");
+    };
+    let bytes = match program().0.write(program().1) {
+        Ok(bytes) => bytes,
+        Err(why) => panic!("{why}"),
+    };
+    if std::fs::write(&path, &bytes).is_err() {
+        panic!("can't write {path}");
+    }
+}
+
+/// Whose first instruction calls what is next to it, so that a branch goes both ways.
+fn program() -> (Image, Place) {
+    let mut image = Image::new();
+    let text = image.add(CONSTANTS, b"-hello\n", 1);
+    // The address of the text after its first byte, in a table that starts with a word.
+    let table = image.add(DATA, &[0; 16], 8);
+    image.point(Place { section: DATA, offset: table.offset + 8 }, text, 1);
+    let written = image.reserve(ZEROS, 4, 4);
+    let first = image.add(LOCALS, &[1, 2, 3], 1);
+    let local = image.add(LOCALS, &5u32.to_le_bytes(), 16);
+    assert!(first.offset == 0 && local.offset == 16);
+
+    let names = [("kernel32", "WriteFile"), ("kernel32", "ExitProcess"), ("kernel32", "GetStdHandle"), ("bcrypt", "BCryptGenRandom")];
+    let mut stubs = Vec::new();
+    for (library, name) in names {
+        let slot = image.import(library, name);
+        assert!(image.import(library, name) == slot);
+        let mut out = Encoder::new();
+        control::address_of(&mut out, 16, Symbol::Runtime(Runtime::Start));
+        let mut bytes = finish(&mut out).bytes().to_vec();
+        // `ldr` in place of `add`, and then the jump.
+        bytes.truncate(4);
+        memory::load(&mut out, 8, 16, at(16, 0), false);
+        control::jump_to_register(&mut out, 16);
+        bytes.extend_from_slice(finish(&mut out).bytes());
+        let stub = image.add(CODE, &bytes, 4);
+        image.link(stub, Link::Slot, slot);
+        stubs.push(stub);
+    }
+
+    let mut out = Encoder::new();
+    let out = &mut out;
+    let call = |out: &mut Encoder, index: u8| control::call_symbol(out, Symbol::Runtime(Runtime::Table(index)));
+    memory::push_pair(out, 30, 19, 16);
+    words::constant(out, 0, (-11i32) as u32 as u64);
+    call(out, 2);
+    control::address_of(out, 1, Symbol::Runtime(Runtime::Table(10)));
+    memory::load(out, 8, 1, at(1, 8), false);
+    words::constant(out, 2, 6);
+    control::address_of(out, 3, Symbol::Runtime(Runtime::Table(11)));
+    words::constant(out, 4, 0);
+    call(out, 0);
+    // The thread local is 5, and gets 7 more.
+    control::local_address_of(out, 19, Symbol::Runtime(Runtime::Table(12)));
+    memory::load(out, 4, 0, at(19, 0), false);
+    words::immediate(out, ADD, 4, 0, 0, 1);
+    // `WriteFile` wrote six bytes.
+    control::address_of(out, 3, Symbol::Runtime(Runtime::Table(11)));
+    memory::load(out, 4, 1, at(3, 0), false);
+    words::alu(out, ADD, 4, 0, 0, 1);
+    call(out, 1);
+    let code = finish(out);
+    let entry = image.add(CODE, code.bytes(), 4);
+    for it in code.relocations() {
+        let place = Place { section: CODE, offset: entry.offset + it.offset() };
+        let Symbol::Runtime(Runtime::Table(index)) = it.target() else {
+            panic!("another symbol");
+        };
+        match index {
+            10 => image.link(place, Link::Address, table),
+            11 => image.link(place, Link::Address, written),
+            12 => image.link(place, Link::Local, local),
+            _ => image.link(place, Link::Branch, stubs[index as usize]),
+        }
+    }
+    (image, entry)
+}
+
+fn finish(out: &mut Encoder) -> Code {
+    let code = out.finish();
+    out.clear();
+    match code {
+        Some(code) => code,
+        None => panic!("no code"),
+    }
+}

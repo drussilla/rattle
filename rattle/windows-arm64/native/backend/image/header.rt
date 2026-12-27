@@ -1,0 +1,159 @@
+//! The file: its headers, and then its sections.
+
+use crate::{BASE, CODE, CONSTANTS, DATA, LOCALS, ZEROS, fill, put_four, up};
+
+#[derive(Clone, Copy)]
+pub struct Contents<'a> {
+    pub parts: &'a [Vec<u8>; 5],
+    pub starts: [u32; 5],
+    pub zeros: u32,
+    pub relocations: &'a [u8],
+    pub relocations_start: u32,
+    pub align: u32,
+    pub entry: u32,
+    /// The start and size of the import tables, and of the slots in them.
+    pub imports: (u32, u32),
+    pub addresses: (u32, u32),
+    pub locals: u32,
+}
+
+const IN_FILE: u32 = 512;
+const HEADERS: u32 = 1024;
+const ARM64: u16 = 0xAA64;
+
+const HAS_CODE: u32 = 0x20;
+const HAS_DATA: u32 = 0x40;
+const CAN_GO: u32 = 0x0200_0000;
+const CAN_RUN: u32 = 0x2000_0000;
+const CAN_READ: u32 = 0x4000_0000;
+const CAN_WRITE: u32 = 0x8000_0000;
+
+/// A thread may be anywhere in memory, and what is written can't be run.
+const FEATURES: u16 = 0x8160;
+
+#[derive(Clone, Copy)]
+struct Section<'a> {
+    name: &'static str,
+    bytes: &'a [u8],
+    start: u32,
+    /// In memory, which may be more than in the file.
+    size: u32,
+    flags: u32,
+}
+
+pub fn write(it: &Contents<'_>) -> Vec<u8> {
+    let part = |section: u8| it.parts[section as usize].as_slice();
+    let start = |section: u8| it.starts[section as usize];
+    let data_size = if it.zeros == 0 { part(DATA).len() as u32 } else { start(ZEROS) + it.zeros - start(DATA) };
+    let all = [
+        plain(".text", part(CODE), start(CODE), HAS_CODE | CAN_READ | CAN_RUN),
+        plain(".rdata", part(CONSTANTS), start(CONSTANTS), HAS_DATA | CAN_READ),
+        Section { size: data_size, ..plain(".data", part(DATA), start(DATA), HAS_DATA | CAN_READ | CAN_WRITE) },
+        plain(".tls", part(LOCALS), start(LOCALS), HAS_DATA | CAN_READ | CAN_WRITE),
+        plain(".reloc", it.relocations, it.relocations_start, HAS_DATA | CAN_READ | CAN_GO),
+    ];
+    let mut out = Vec::new();
+    write_headers(&mut out, it, &all);
+    fill(&mut out, HEADERS as usize);
+    for section in all.iter() {
+        out.extend_from_slice(section.bytes);
+        fill(&mut out, IN_FILE as usize);
+    }
+    out
+}
+
+fn plain<'a>(name: &'static str, bytes: &'a [u8], start: u32, flags: u32) -> Section<'a> {
+    Section { name, bytes, start, size: bytes.len() as u32, flags }
+}
+
+fn put_two(out: &mut Vec<u8>, number: u16) {
+    out.extend_from_slice(&number.to_le_bytes());
+}
+
+fn put_eight(out: &mut Vec<u8>, number: u64) {
+    out.extend_from_slice(&number.to_le_bytes());
+}
+
+fn write_headers(out: &mut Vec<u8>, it: &Contents<'_>, all: &[Section<'_>]) {
+    let (mut count, mut end, mut data) = (0u16, 0, 0);
+    for section in all {
+        if section.size != 0 {
+            count += 1;
+            end = up((section.start + section.size) as u64, it.align) as u32;
+            data += up(section.bytes.len() as u64, IN_FILE) as u32;
+        }
+    }
+    let code = up(all[0].bytes.len() as u64, IN_FILE) as u32;
+
+    // The header for DOS, which only says where the next one is.
+    out.extend_from_slice(b"MZ");
+    out.resize(60, 0);
+    put_four(out, 64);
+    out.extend_from_slice(b"PE\0\0");
+    put_two(out, ARM64);
+    put_two(out, count);
+    // No time stamp, and no symbols.
+    put_four(out, 0);
+    put_four(out, 0);
+    put_four(out, 0);
+    put_two(out, 240);
+    put_two(out, 0x22);
+
+    put_two(out, 0x20B);
+    put_two(out, 0);
+    put_four(out, code);
+    put_four(out, data - code);
+    put_four(out, it.zeros);
+    put_four(out, it.entry);
+    put_four(out, all[0].start);
+    put_eight(out, BASE);
+    put_four(out, it.align);
+    put_four(out, IN_FILE);
+    // Windows 6.2 is the first for ARM.
+    for number in [6, 2, 0, 0, 6, 2, 0, 0] {
+        put_two(out, number);
+    }
+    put_four(out, end);
+    put_four(out, HEADERS);
+    put_four(out, 0);
+    // It has a console.
+    put_two(out, 3);
+    put_two(out, FEATURES);
+    // How much stack and heap to reserve, and to have at the start.
+    for size in [1 << 20, 1 << 12, 1 << 20, 1 << 12] {
+        put_eight(out, size);
+    }
+    put_four(out, 0);
+    put_four(out, 16);
+    let relocations = if it.relocations.is_empty() { (0, 0) } else { (it.relocations_start, it.relocations.len() as u32) };
+    let locals = if it.locals == 0 { (0, 0) } else { (it.locals, 40) };
+    for index in 0..16 {
+        let (start, size) = match index {
+            1 => it.imports,
+            5 => relocations,
+            9 => locals,
+            12 => it.addresses,
+            _ => (0, 0),
+        };
+        put_four(out, start);
+        put_four(out, size);
+    }
+
+    let mut place = HEADERS;
+    for section in all {
+        if section.size == 0 {
+            continue;
+        }
+        let size = up(section.bytes.len() as u64, IN_FILE) as u32;
+        let name = out.len();
+        out.extend_from_slice(section.name.as_bytes());
+        out.resize(name + 8, 0);
+        put_four(out, section.size);
+        put_four(out, section.start);
+        put_four(out, size);
+        put_four(out, if size == 0 { 0 } else { place });
+        out.resize(out.len() + 12, 0);
+        put_four(out, section.flags);
+        place += size;
+    }
+}

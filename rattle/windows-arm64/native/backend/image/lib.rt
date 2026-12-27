@@ -1,0 +1,321 @@
+//! Writes Windows executables for ARM64.
+//!
+//! Code and data are put in sections, and each part has a place there. What refers to a place is
+//! filled in at the end, when each section has its address.
+
+#![targets("x86_64-linux")]
+
+mod header;
+mod imports;
+
+use imports::Imports;
+
+pub const CODE: u8 = 0;
+/// What is never written.
+pub const CONSTANTS: u8 = 1;
+pub const DATA: u8 = 2;
+/// Data that starts as zeros, and isn't in the file.
+pub const ZEROS: u8 = 3;
+/// What each thread gets a copy of.
+pub const LOCALS: u8 = 4;
+/// The addresses that Windows fills in, one for each import.
+const SLOTS: u8 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub section: u8,
+    pub offset: u32,
+}
+
+/// The instructions that a link fills in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// A `b` or `bl`.
+    Branch,
+    /// An `adrp`, and an `add` for the rest.
+    Address,
+    /// An `adrp`, and an `ldr` of the eight bytes at the place.
+    Slot,
+    /// The six instructions that find a place in the thread's own copy.
+    Local,
+}
+
+#[derive(Clone, Copy)]
+struct Pointer {
+    at: Place,
+    to: Place,
+    offset: u64,
+}
+
+#[derive(Drop)]
+pub struct Image {
+    /// The bytes of each section up to `LOCALS`. That of `ZEROS` stays empty.
+    parts: [Vec<u8>; 5],
+    zeros: u32,
+    /// The largest alignment of a part, and of a thread local.
+    align: u32,
+    local_align: u32,
+    pointers: Vec<Pointer>,
+    links: Vec<(Place, Link, Place)>,
+    imports: Imports,
+}
+
+/// Where each section starts, counted from the start of the image.
+#[derive(Drop)]
+struct Addresses {
+    starts: [u32; 5],
+    slots: Vec<u32>,
+    /// Where the number of this module among those with thread locals is.
+    module: u32,
+}
+
+/// Windows loads the image somewhere else, and changes each pointer in it.
+const BASE: u64 = 0x1_4000_0000;
+const PAGE: u32 = 4096;
+/// An image is loaded at a multiple of this.
+const LARGEST_ALIGN: u32 = 1 << 16;
+/// Any two addresses in it are nearer than an instruction reaches.
+const LARGEST: u64 = 1 << 31;
+
+const TOO_LARGE: &str = "the executable is too large";
+
+impl Image {
+    pub fn new() -> Image {
+        Image {
+            parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            zeros: 0,
+            align: PAGE,
+            local_align: 1,
+            pointers: Vec::new(),
+            links: Vec::new(),
+            imports: Imports::new(),
+        }
+    }
+
+    pub fn add(&mut self, section: u8, bytes: &[u8], align: u32) -> Place {
+        self.note(section, align);
+        let part = &mut self.parts[section as usize];
+        fill(part, align as usize);
+        let offset = part.len() as u32;
+        part.extend_from_slice(bytes);
+        Place { section, offset }
+    }
+
+    /// Bytes of zeros. In `ZEROS`, they take no room in the file.
+    pub fn reserve(&mut self, section: u8, size: u32, align: u32) -> Place {
+        self.note(section, align);
+        if section != ZEROS {
+            let place = self.add(section, &[], align);
+            let part = &mut self.parts[section as usize];
+            part.resize(part.len() + size as usize, 0);
+            return place;
+        }
+        // A sum that is too large stays so, and `write` then refuses.
+        let offset = up(self.zeros as u64, align);
+        self.zeros = (offset + size as u64).min(u32::MAX as u64) as u32;
+        Place { section, offset: offset as u32 }
+    }
+
+    fn note(&mut self, section: u8, align: u32) {
+        self.align = self.align.max(align);
+        if section == LOCALS {
+            self.local_align = self.local_align.max(align);
+        }
+    }
+
+    /// The slot that gets the address of a function. The library's name has no `.dll`.
+    pub fn import(&mut self, library: &str, name: &str) -> Place {
+        Place { section: SLOTS, offset: self.imports.find(library, name) }
+    }
+
+    /// Overwrites bytes that are there.
+    pub fn put(&mut self, at: Place, bytes: &[u8]) {
+        let start = at.offset as usize;
+        self.parts[at.section as usize][start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The eight bytes there get the address so many bytes after a place.
+    pub fn point(&mut self, at: Place, to: Place, offset: u64) {
+        self.pointers.push(Pointer { at, to, offset });
+    }
+
+    /// The instructions there get the place.
+    pub fn link(&mut self, at: Place, how: Link, to: Place) {
+        self.links.push((at, how, to));
+    }
+
+    /// The bytes of the file.
+    pub fn write(self, entry: Place) -> Result<Vec<u8>, &'static str> {
+        let mut image = self;
+        if image.align > LARGEST_ALIGN {
+            return Err("something has an alignment of more than 64 KiB");
+        }
+        // Windows writes the number there, and the loader reads the block.
+        let has_locals = !image.parts[LOCALS as usize].is_empty();
+        let (module, block) = if has_locals {
+            (image.reserve(DATA, 4, 4), image.reserve(CONSTANTS, 40, 8))
+        } else {
+            (NOWHERE, NOWHERE)
+        };
+        let table = image.imports.lay(&mut image.parts[CONSTANTS as usize]);
+
+        let mut starts = [0u32; 5];
+        let mut at = image.align as u64;
+        let mut sizes = [0u64; 5];
+        for section in [CODE, CONSTANTS, DATA, ZEROS, LOCALS] {
+            let index = section as usize;
+            let size = if section == ZEROS { image.zeros as u64 } else { image.parts[index].len() as u64 };
+            sizes[index] = size;
+            // The zeros are the end of the data's section.
+            at = if section == ZEROS { up(at, LARGEST_ALIGN.min(image.align)) } else { up(at, image.align) };
+            starts[index] = at as u32;
+            at += size;
+            if at >= LARGEST {
+                return Err(TOO_LARGE);
+            }
+        }
+        let constants = starts[CONSTANTS as usize];
+        let slots = table.slots.iter().map(|slot| constants + slot).collect();
+        let addresses = Addresses { starts, slots, module: if has_locals { starts[DATA as usize] + module.offset } else { 0 } };
+        table.finish(&mut image.parts[CONSTANTS as usize], constants);
+        if has_locals {
+            image.describe_locals(block, module);
+        }
+        for index in 0..image.pointers.len() {
+            let it = image.pointers[index];
+            let target = BASE.wrapping_add(addresses.of(it.to) as u64).wrapping_add(it.offset);
+            image.put(it.at, &target.to_le_bytes());
+        }
+        for index in 0..image.links.len() {
+            let (place, how, to) = image.links[index];
+            let start = place.offset as usize;
+            let code = &mut image.parts[place.section as usize][start..];
+            if !fill_in(code, how, addresses.of(place), &addresses, to) {
+                return Err(TOO_LARGE);
+            }
+        }
+        let relocations = relocations(&image.pointers, &addresses);
+        let end = up(at, image.align) as u32;
+        Ok(header::write(&header::Contents {
+            parts: &image.parts,
+            starts,
+            zeros: image.zeros,
+            relocations: &relocations,
+            relocations_start: end,
+            align: image.align,
+            entry: addresses.of(entry),
+            imports: (constants + table.start, table.directory_size),
+            addresses: (constants + table.first_slot, table.slots_size),
+            locals: if has_locals { addresses.of(block) } else { 0 },
+        }))
+    }
+
+    /// Fills in Windows's `IMAGE_TLS_DIRECTORY64`: the first copy, where the module's number goes, no
+    /// functions to call, no more zeros, and the alignment.
+    fn describe_locals(&mut self, block: Place, module: Place) {
+        let size = self.parts[LOCALS as usize].len() as u64;
+        let first = Place { section: LOCALS, offset: 0 };
+        self.point(block, first, 0);
+        self.point(Place { offset: block.offset + 8, ..block }, first, size);
+        self.point(Place { offset: block.offset + 16, ..block }, module, 0);
+        let align = (self.local_align.trailing_zeros() + 1) << 20;
+        self.put(Place { offset: block.offset + 36, ..block }, &align.to_le_bytes());
+    }
+}
+
+const NOWHERE: Place = Place { section: DATA, offset: 0 };
+
+impl Addresses {
+    fn of(&self, place: Place) -> u32 {
+        if place.section == SLOTS {
+            self.slots[place.offset as usize]
+        } else {
+            self.starts[place.section as usize] + place.offset
+        }
+    }
+}
+
+/// Gives whether the instructions reach the place.
+fn fill_in(code: &mut [u8], how: Link, from: u32, addresses: &Addresses, to: Place) -> bool {
+    match how {
+        Link::Branch => {
+            let distance = (addresses.of(to) as i64 - from as i64) >> 2;
+            if distance < -(1 << 25) || distance >= 1 << 25 {
+                return false;
+            }
+            set(code, 0, distance as u32 & 0x3FF_FFFF);
+        }
+        Link::Address => {
+            set(code, 0, page_bits(from, addresses.of(to)));
+            set(code, 1, addresses.of(to) % PAGE << 10);
+        }
+        Link::Slot => {
+            set(code, 0, page_bits(from, addresses.of(to)));
+            set(code, 1, addresses.of(to) % PAGE / 8 << 10);
+        }
+        Link::Local => {
+            set(code, 1, page_bits(from + 4, addresses.module));
+            set(code, 2, addresses.module % PAGE / 4 << 10);
+            if to.offset >= 1 << 24 {
+                return false;
+            }
+            set(code, 4, to.offset >> 12 << 10);
+            set(code, 5, to.offset % PAGE << 10);
+        }
+    }
+    true
+}
+
+/// How far an `adrp` goes, as it has it.
+fn page_bits(from: u32, to: u32) -> u32 {
+    let pages = (to / PAGE).wrapping_sub(from / PAGE);
+    pages % 4 << 29 | (pages >> 2) % (1 << 19) << 5
+}
+
+/// Adds bits to an instruction, where it has zeros.
+fn set(code: &mut [u8], index: usize, bits: u32) {
+    for byte in 0..4 {
+        code[index * 4 + byte] |= (bits >> (byte * 8)) as u8;
+    }
+}
+
+/// A block for each page that has pointers, which says where in it they are.
+fn relocations(pointers: &[Pointer], addresses: &Addresses) -> Vec<u8> {
+    let mut places: Vec<u32> = pointers.iter().map(|it| addresses.of(it.at)).collect();
+    places.sort();
+    let mut out = Vec::new();
+    let mut first = 0;
+    while first < places.len() {
+        let page = places[first] / PAGE;
+        let mut end = first;
+        while end < places.len() && places[end] / PAGE == page {
+            end += 1;
+        }
+        let count = (end - first + 1) / 2 * 2;
+        put_four(&mut out, page * PAGE);
+        put_four(&mut out, 8 + 2 * count as u32);
+        for index in first..first + count {
+            // An entry of zero fills the block.
+            let entry = if index < end { 0xA000 | places[index] % PAGE } else { 0 };
+            out.push(entry as u8);
+            out.push((entry >> 8) as u8);
+        }
+        first = end;
+    }
+    out
+}
+
+fn put_four(out: &mut Vec<u8>, number: u32) {
+    out.extend_from_slice(&number.to_le_bytes());
+}
+
+fn up(size: u64, align: u32) -> u64 {
+    let align = align as u64;
+    (size + align - 1) / align * align
+}
+
+/// Adds zeros up to a multiple.
+fn fill(out: &mut Vec<u8>, align: usize) {
+    let size = up(out.len() as u64, align as u32) as usize;
+    out.resize(size, 0);
+}

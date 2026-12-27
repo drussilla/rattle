@@ -56,7 +56,25 @@ function Test-Instructions {
     "$($pairs.Count) instructions agree with clang"
 }
 
-$all = [ordered]@{ instructions = { Test-Instructions } }
+# An executable that a program makes by hand runs, and is the same each time.
+function Test-Executable {
+    $program = Build-Test 'executable' 'windows/encoder','windows/image',"${codegen}/quick/ir:flat_ir",'compiler/backend/object'
+    $made = foreach ($name in 'first','second') {
+        $path = "$root/executable-$name.exe"
+        if (Test-Path $path) { Remove-Item $path }
+        & $program $path
+        if ($LASTEXITCODE -ne 0) { throw "executable returned $LASTEXITCODE." }
+        $path
+    }
+    $said = (& $made[0]) -join "`n"
+    if ($LASTEXITCODE -ne 12 -or $said -cne 'hello') { throw "It returned $LASTEXITCODE and printed: $said" }
+    if ((Get-FileHash $made[0]).Hash -cne (Get-FileHash $made[1]).Hash) { throw 'It is different each time.' }
+    $bytes = [IO.File]::ReadAllBytes($made[0])
+    if ([BitConverter]::ToUInt32($bytes, [BitConverter]::ToInt32($bytes, 60) + 8) -ne 0) { throw 'It has a time stamp.' }
+    "an executable of $($bytes.Length) bytes runs"
+}
+
+$all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)
 $failed = 0
