@@ -169,8 +169,7 @@ fn interpret(words: &[String]) -> Result<(), String> {
 
 fn main() -> u8 {
     let Ok(args) = std::env::try_args() else { return 2; };
-    let mut words = Vec::new();
-    for it in args.skip(1) { words.push(it); }
+    let words: Vec<String> = args.skip(1).collect();
     if words.len() > 0 && words[0].as_str() == "--interpret" {
         return match interpret(&words.as_slice()[1..]) {
             Ok(()) => 0,
