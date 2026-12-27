@@ -1,16 +1,10 @@
 byte<5> byte<5>byte<5> 25.000 Wide { a: 5, b: 1, c: 5 }
-size 24 align 8
 float<3.5> float<3.5>float<3.5> 12.250 Wide { a: 5, b: 8, c: 3 }
-size 24 align 8
 dot two dots 0.250 Wide { a: 1, b: 9, c: 3 }
-size 3 align 1
 word<9> word<9>word<9> 81.000 Wide { a: 5, b: 4, c: 9 }
-size 24 align 8
 dot two dots 0.250 Wide { a: 4, b: 12, c: 6 }
-size 3 align 1
+dot byte<5>
 dropped a dot of 7
-ate 6
-ate 1005
 dropped a dot of 4
 step 0 gives 6
 step 1 gives 15
@@ -22,9 +16,9 @@ ownedx2
 xxx
 counted 3
 7 of 2 Wide { a: 1, b: 2, c: 3 } of 24
-1 has 1 bytes
-"two" has 16 bytes
-3.5 has 4 bytes
-[4, -4] has 16 bytes
-Some(Wide { a: 5, b: 6, c: 7 }) has 32 bytes
-72 1
+1
+"two"
+3.5
+[4, -4]
+Some(Wide { a: 5, b: 6, c: 7 })
+3 Wide { a: 1, b: 1, c: 1 }

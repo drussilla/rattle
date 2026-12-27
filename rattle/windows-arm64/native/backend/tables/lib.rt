@@ -39,8 +39,10 @@ impl Routine {
     }
 }
 
-/// The numbers below are those of aborts.
+/// The numbers below are those of aborts, but for the last.
 pub const ROUTINES: u8 = 16;
+/// The processor can't divide two words by one, so that is a function of the runtime.
+pub const DIVIDE_LONG: Runtime = Runtime::Table(ROUTINES - 1);
 
 /// What a slot holds. The numbers are those of terms of whoever has the slot.
 #[derive(Clone, PartialEq, Eq, Drop)]

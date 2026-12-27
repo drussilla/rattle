@@ -23,6 +23,7 @@ pub fn alias(calls: &SystemCalls, symbol: Symbol) -> Symbol {
         Runtime::Fill => "fill",
         Runtime::Compare => "compare",
         Runtime::Remainder => "remainder",
+        tables::DIVIDE_LONG => "divide_long",
         Runtime::MapPages => "map_pages",
         Runtime::UnmapPages => "unmap_pages",
         Runtime::RemapPages => "remap_pages",

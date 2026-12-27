@@ -128,6 +128,23 @@ function Edit-Flat([string]$Flat) {
 '@ '    branch(e, op, condition, label);'
     # A test calls the emitter for one operation at a time.
     foreach ($name in 'emit','encode') { Edit-Text "$Flat/lib.rt" "`nmod ${name};`n" "`npub mod ${name};`n" }
+    # The processor can't divide two words by one.
+    Edit-Text "$Flat/scalars/steps.rt" @'
+    b.push(Op {
+        c: above,
+        ..op(Kind::DivideLong, 8, 0, 8, low, by)
+    })
+'@ @'
+    for (index, word) in [above, low, by].into_iter().enumerate() {
+        b.push(op(Kind::Outgoing, 8, index as u8, 8, word, ANY));
+    }
+    let routine = b.name(object::Symbol::Runtime(tables::DIVIDE_LONG));
+    b.push(marker(Kind::Call, routine, 0));
+    b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY))
+'@
+    # Generic code is never shared, so a call of a generic function is one of an instance by its descriptor.
+    Edit-Text "$Flat/from_mir/callees.rt" 'Callee::Function(id, site(r, id, arguments))' 'Callee::Descriptor(site(r, id, arguments))'
+    Edit-Text "$Flat/reached.rt" 'it has no code for a use of a witness or of a type''s size' 'it upcasts a `dyn`, or moves out of one with `self: Box<Self>`, which this back end can''t'
     # The emitter says if it has no code for something.
     Edit-Text "$Flat/reached.rt" "`"its code is too large`"" "`"it has an operation that this back end lacks, or its code is too large`""
     Edit-Text "$Flat/lib.rt" "            oldest: 0,`n" "            oldest: 0,`n            is_lacking: false,`n"

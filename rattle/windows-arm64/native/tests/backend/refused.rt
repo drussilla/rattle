@@ -1,4 +1,4 @@
-//! A `dyn` that becomes one of its supertrait, which the back end doesn't have.
+//! What this back end refuses: a `dyn` that becomes one of its supertrait, and one that a method takes by value.
 #![dialect(Rust)]
 
 trait Low {
@@ -6,7 +6,7 @@ trait Low {
 }
 
 trait High: Low {
-    fn high(&self) -> u32;
+    fn high(self: Box<Self>) -> u32;
 }
 
 impl Low for u32 {
@@ -14,13 +14,15 @@ impl Low for u32 {
 }
 
 impl High for u32 {
-    fn high(&self) -> u32 { *self + 1 }
+    fn high(self: Box<Self>) -> u32 { *self + 1 }
 }
 
 #[inline(never)]
 fn up(it: &dyn High) -> &dyn Low { it }
 
+#[inline(never)]
+fn eat(it: Box<dyn High>) -> u32 { it.high() }
+
 fn main() {
-    let number = 5u32;
-    println!("{} {}", up(&number).low(), number.high());
+    println!("{} {}", up(&5u32).low(), eat(Box::new(6u32)));
 }

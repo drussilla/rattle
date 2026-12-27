@@ -3,7 +3,7 @@
 //!
 //! All terms here are closed. `NONE` is one that has no value.
 
-use crate::graph;
+use crate::{finish, graph};
 use crate::session::Session;
 use crate::table::NONE;
 use crate::terms::members::{applied, counts};
@@ -106,6 +106,9 @@ impl<'a> Session<'a> {
     /// The function with the code for this one, which the next instances have unless it is plain.
     pub fn request(&mut self, callee: TermId) -> Option<ItemId> {
         let s = &mut self.parts.specializer;
+        // What this adds would go with the latest code, which the next one drops.
+        finish::drop_latest(s);
+        self.parts.latest = None;
         let record = graph::record_of(s, &mut self.parts.lender, callee);
         graph::explore(s, &mut self.parts.lender, record);
         let (id, arguments) = s.name_callee(callee);

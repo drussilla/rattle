@@ -1,4 +1,5 @@
-//! Tables: what a program finds out at run time about a type that it doesn't know.
+//! Tables: what a program finds out at run time about a type that it doesn't know. No type parameter can be a `dyn`, so nothing asks
+//! for the size of one but `drop`.
 #![dialect(Rust)]
 
 use std::fmt::Debug;
@@ -22,7 +23,6 @@ trait Shape: Named {
     fn area(&self) -> f64;
     fn wide(&self, more: u64) -> Wide;
     fn grow(&mut self, by: u32);
-    fn eat(self: Box<Self>) -> u64;
 }
 
 #[derive(Debug)]
@@ -49,9 +49,6 @@ impl<T: Copy + Into<f64> + From<u8> + std::ops::Add<Output = T> + Debug> Shape f
             self.side = self.side + T::from(1);
         }
     }
-    fn eat(self: Box<Self>) -> u64 {
-        self.side.into() as u64 + 1000
-    }
 }
 
 struct Dot([u8; 3]);
@@ -75,9 +72,6 @@ impl Shape for Dot {
     fn grow(&mut self, by: u32) {
         self.0[1] = self.0[1].wrapping_add(by as u8);
     }
-    fn eat(self: Box<Self>) -> u64 {
-        self.0[2] as u64
-    }
 }
 
 impl Drop for Dot {
@@ -90,7 +84,6 @@ impl Drop for Dot {
 fn show(it: &mut dyn Shape) {
     it.grow(2);
     println!("{} {} {:.3} {:?}", it.name(), it.twice(), it.area(), it.wide(5));
-    println!("size {} align {}", size_of_val(it), align_of_val(it));
 }
 
 #[inline(never)]
@@ -134,8 +127,8 @@ fn main() {
         show(&mut **it);
     }
     let last = shapes.pop().unwrap();
-    println!("ate {}", last.eat());
-    println!("ate {}", shapes.remove(0).eat());
+    println!("{} {}", last.name(), shapes.remove(0).name());
+    drop(last);
     drop(shapes);
 
     for (number, step) in STEPS.iter().enumerate() {
@@ -160,8 +153,8 @@ fn main() {
     println!("{} {}", pick[black_box(0)](&[7, 8]), first(&[Wide { a: 1, b: 2, c: 3 }]));
     let some: [&dyn Debug; 5] = [&1u8, &"two", &3.5f32, &[4i64, -4], &Some(Wide { a: 5, b: 6, c: 7 })];
     for it in some {
-        println!("{it:?} has {} bytes", size_of_val(it));
+        println!("{it:?}");
     }
     let slice: Box<[Wide]> = vec![Wide { a: 1, b: 1, c: 1 }; black_box(3)].into_boxed_slice();
-    println!("{} {}", size_of_val(&*slice), align_of_val("text"));
+    println!("{} {:?}", slice.len(), slice[black_box(2)]);
 }

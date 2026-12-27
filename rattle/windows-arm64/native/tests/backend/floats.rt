@@ -1,4 +1,6 @@
 //! Floats: each operation for all pairs of edges, casts at each integer's edges, and text.
+//! `rem` and `mul add` in floats.txt are from Windows' own library, since those of mingw, which rustc links, are
+//! wrong: 1.0 % 0.1 gives 0 there.
 #![dialect(Rust)]
 
 use std::hint::black_box;
@@ -46,7 +48,7 @@ macro_rules! each {
             "sqrt" |a, _b| a.sqrt().to_bits();
             "round" |a, _b| a.floor().to_bits() ^ a.ceil().to_bits().rotate_left(3) ^ a.trunc().to_bits().rotate_left(6);
             "nearest" |a, _b| a.round_ties_even().to_bits() ^ (a.round().to_bits()).rotate_left(5);
-            "mul add" |a, b| a.mul_add(b, 1.5).to_bits();
+            "mul add" |a, b| { let it = a.mul_add(b, 1.5); if it.is_nan() { 1 } else { it.to_bits() } };
             "total" |a, b| a.total_cmp(&b) as i8;
         }
     };

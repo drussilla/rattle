@@ -111,6 +111,36 @@ function Test-Program([string]$Name) {
     "$((Get-Item $built.Executable).Length) bytes print the right $(($wanted -split "`n").Count - 1) lines"
 }
 
+# Builds a program with rattle-arm64, and returns what BuildNative.ps1 does.
+function Build-Program([string]$Name) {
+    & "$PSScriptRoot/BuildNative.ps1" "$tests/$Name.rt" -Compiler $Compiler -BackEnd (Get-BackEnd) -Directory "$root/$Name" 6>"$root/$Name.log"
+}
+
+# A program that needs what the back end lacks doesn't build, and the message names each function.
+function Test-Refused {
+    try { $built = Build-Program 'refused' } catch { $built = $null }
+    if ($built) { throw 'It was built.' }
+    $said = [IO.File]::ReadAllText("$root/refused.log")
+    foreach ($name in 'up','eat') {
+        if ($said -cnotmatch "error: refused::$name[^ ]*: it upcasts a ``dyn``, or moves out of one") { throw "It says nothing of ${name}:`n$said" }
+    }
+    if (Test-Path "$root/refused/refused.exe") { throw 'It left an executable.' }
+    'each unsupported function is named'
+}
+
+# Each way to stop has its message and its exit code.
+function Test-Aborts {
+    $program = (Build-Program 'aborts').Executable
+    $ways = [ordered]@{ panic=132,'no 3'; bounds=132,'aborts.rt'; overflow=132,'aborts.rt'; stack=139,'stack overflow'; heap=132,'out of memory'; exit=7,''; other=0,'' }
+    foreach ($way in $ways.Keys) {
+        $code, $text = $ways[$way]
+        $said = (& $program $way 2>"$root/aborts.err") -join "`n"
+        $ended, $message = $LASTEXITCODE, [IO.File]::ReadAllText("$root/aborts.err")
+        if ($ended -ne $code -or !$said.StartsWith('start') -or !$message.Contains($text)) { throw "$way returned $ended, and said: $said $message" }
+    }
+    "$($ways.Count) ways to end are right"
+}
+
 # rattle-arm64 itself, built by -BackEnd or by mir-native if that wasn't given.
 function Get-BackEnd {
     if ($BackEnd) { return (Resolve-Path -LiteralPath $BackEnd).Path }
@@ -125,7 +155,8 @@ function Get-BackEnd {
 }
 $backendCrates = 'windows/program','compiler/backend/codegen','compiler/encoding'
 
-$all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations } }
+$all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
+    refused = { Test-Refused }; aborts = { Test-Aborts } }
 foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)

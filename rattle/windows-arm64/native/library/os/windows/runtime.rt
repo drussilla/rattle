@@ -461,3 +461,65 @@ unsafe fn copy_variables(list: *const u16, out: *mut u16, size: usize, count: us
     }
     (size, count)
 }
+
+// ---- Arithmetic that has no instruction
+
+/// Two words over one that is above the first, by halves of a word, as in Knuth's algorithm D. It can't
+/// divide numbers of 128 bits itself, since that comes back here.
+pub fn divide_long(high: u64, low: u64, by: u64) -> u64 {
+    let up = by.leading_zeros();
+    let divisor = by << up;
+    let top = if up == 0 { high } else { high << up | low >> (64 - up) };
+    let rest = low << up;
+    let first = half_quotient(top, rest >> 32, divisor);
+    let left = (top << 32 | rest >> 32).wrapping_sub(first.wrapping_mul(divisor));
+    let second = half_quotient(left, rest & LOW_HALF, divisor);
+    first << 32 | second
+}
+
+const LOW_HALF: u64 = 0xFFFF_FFFF;
+
+/// Half a word of the quotient. The divisor has its top bit set.
+fn half_quotient(above: u64, next: u64, divisor: u64) -> u64 {
+    let (high, low) = (divisor >> 32, divisor & LOW_HALF);
+    let mut guess = above / high;
+    let mut rest = above - guess * high;
+    // The guess is too large by two at most.
+    while guess > LOW_HALF || guess * low > (rest << 32 | next) {
+        guess -= 1;
+        rest += high;
+        if rest > LOW_HALF { break; }
+    }
+    guess
+}
+
+/// The rest of a float's division by another, which has the sign of the first. Both are given by their bits,
+/// and have eight bytes if `is_wide` isn't zero.
+pub fn remainder(left: u64, right: u64, is_wide: u64) -> u64 {
+    let (digits, sign) = if is_wide != 0 { (52u32, 1u64 << 63) } else { (23, 1 << 31) };
+    let unit = 1u64 << digits;
+    let infinity = sign - unit;
+    let own_sign = left & sign;
+    let (left, right) = (left & (sign - 1), right & (sign - 1));
+    if left >= infinity || right > infinity || right == 0 { return own_sign | infinity | unit >> 1; }
+    if left < right { return own_sign | left; }
+    // Each is a number times two to the power of its exponent. Without one, a float is small.
+    let (mut exponent, last) = (at_least_one(left >> digits), at_least_one(right >> digits));
+    let mut rest = if left < unit { left } else { left & (unit - 1) | unit };
+    let by = if right < unit { right } else { right & (unit - 1) | unit };
+    loop {
+        if rest >= by { rest -= by; }
+        if exponent == last { break; }
+        exponent -= 1;
+        rest <<= 1u32;
+    }
+    if rest == 0 { return own_sign; }
+    // The highest digit goes back where a float has it, unless that takes too small an exponent.
+    let up = u64::min((rest.leading_zeros() - (63 - digits)) as u64, last - 1);
+    let whole = rest << up as u32;
+    own_sign | if whole < unit { whole } else { (last - up) << digits | whole & (unit - 1) }
+}
+
+fn at_least_one(exponent: u64) -> u64 {
+    if exponent == 0 { 1 } else { exponent }
+}
