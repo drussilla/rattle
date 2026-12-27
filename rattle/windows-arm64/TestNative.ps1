@@ -23,12 +23,16 @@ if ($status -ne 0 -or $said -cne $expected) { throw "words returned $status and 
 foreach ($file in Get-ChildItem "$PSScriptRoot/native/tests/*.rt" | Where-Object Name -ne 'words.rt') {
     $wanted = ([IO.File]::ReadAllLines($file.FullName)[0] -replace '^//= ','')
     $failed = $false
+    $old = "$root/$($file.BaseName)/$($file.BaseName).exe"
+    [void][IO.Directory]::CreateDirectory((Split-Path $old))
+    [IO.File]::WriteAllText($old, 'old')
     $said = try { & "$PSScriptRoot/BuildNative.ps1" $file.FullName @making -Directory "$root/$($file.BaseName)" 6>&1 } catch { $failed = $true; "$_" }
     # The messages came before the exception, so ask the compiler once more.
     Push-Location "$PSScriptRoot/.."
     try { $text = (& $Compiler ([IO.Path]::GetRelativePath($PWD.Path, "$root/$($file.BaseName)/manifest.txt").Replace('\','/')) ([IO.Path]::GetRelativePath($PWD.Path, "$root/$($file.BaseName)/mir").Replace('\','/')) 2>&1) -join "`n" }
     finally { Pop-Location }
     if (!$failed -or !$text.Contains($wanted)) { throw "$($file.Name) should fail with $wanted. The compiler said:`n$text" }
+    if (Test-Path $old) { throw "$($file.Name) left the executable from before." }
     Write-Host "$($file.Name) was refused as it should be."
 }
 Write-Host 'Native tests passed.'

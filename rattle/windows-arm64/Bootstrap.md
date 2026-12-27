@@ -52,9 +52,11 @@ The back end is a Rattle program, so something else has to compile it once. The
 compiler has an interpreter for MIR, which computes constants. So
 `rattle-build --interpret` runs the back end on its own MIR, and prints the first
 `rattle_arm64.exe`. [First.ps1](native/First.ps1) does that when `BuildNative.ps1`
-finds none, and keeps it in `build/native/first`. It makes all later ones, so an
-edit of the back end can't break the tool that builds it. Delete that folder if
-the format of MIR changes.
+finds none, and keeps it in `build/native/first`. All later ones start with it, so
+an edit of the back end can't break the tool that builds it. When a source in
+`compiler`, `library` or here changes, the next build makes a new back end, which
+has to make itself again. That takes seconds. It fails if MIR's format changed
+since the first one, and then says what to delete.
 
 - Generations 2 and 3 build for `aarch64-windows`, and generation 1 for
   `x86_64-linux`. [Compiler.ps1](native/Compiler.ps1) makes that change in a

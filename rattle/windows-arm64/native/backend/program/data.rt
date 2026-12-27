@@ -10,7 +10,7 @@ use specializer::Session;
 use x64_backend::{compile_static, descriptor};
 
 /// The runtime fills in where the arguments and the environment are.
-const INPUT_BYTES: u32 = 48;
+const INPUT_BYTES: u64 = 48;
 
 /// The terms of an item without parameters.
 fn closed<'t>(terms: List<'t, Term<'t>>) -> Generics<'t> {
@@ -58,7 +58,7 @@ impl<'a> Program<'a> {
         };
         match layout {
             Some(it) if it.size() < LARGEST_LOCAL => {
-                let place = self.image.reserve(LOCALS, it.size() as u32, it.align() as u32);
+                let place = self.image.reserve(LOCALS, it.size(), it.align() as u32);
                 self.set_place(Symbol::ThreadLocal(id), place);
             }
             _ => self.refuse(name, "its type is too large"),
@@ -103,7 +103,7 @@ impl<'a> Program<'a> {
         let place = match contents {
             Contents::Constant(data) => self.add_data(CONSTANTS, data, slots, name),
             Contents::Variable(data) => self.add_data(DATA, data, slots, name),
-            Contents::Zeroed(size, align) => self.image.reserve(ZEROS, *size as u32, *align as u32),
+            Contents::Zeroed(size, align) => self.image.reserve(ZEROS, *size, *align as u32),
             _ => return self.refuse(name, "it isn't data"),
         };
         self.set_place(symbol, place);

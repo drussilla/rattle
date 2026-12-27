@@ -220,10 +220,13 @@ at a time.
 | Path in `windows-arm64/native` | What it has |
 |---|---|
 | `library/os`, `library/std` | The Windows files laid over the library |
-| `backend/allocate`, `emit`, `encode` | The ARM64 replacements |
-| `backend/program.rt` | What the program reaches, statics, tables, thread locals |
-| `backend/thunks.rt` | The code behind descriptors |
-| `backend/image.rt` | The `.exe` |
+| `backend/flat/allocate`, `emit`, `encode` | The ARM64 replacements for quick's register allocation, instruction selection and encoder |
+| `backend/flat/calls/thunks.rt` | The code behind descriptors |
+| `backend/mid`, `specializer`, `tables`, `x64_backend` | Files of quick's crates of those names that differ here |
+| `backend/program` | What the program reaches, statics, tables, thread locals |
+| `backend/image` | The `.exe` |
+| `Library.ps1`, `Compiler.ps1`, `Backend.ps1` | Copy upstream's sources and lay these over them |
+| `First.ps1` | Finds `rattle-arm64`, or makes it |
 | `rattle-arm64.rt` | The command: `rattle-arm64 CRATE OUTPUT FILE..` |
 
 ## Tests
@@ -274,9 +277,10 @@ Each part is first tested with a known one on the other side.
 
 ## Risks
 
-- **The first back end is only as right as the interpreter.** It has to be the
-  same file as the one that it makes of itself, and `SelfBuild.ps1` compares two
-  more generations.
+- **The first back end is only as right as the interpreter,** and after a change of
+  MIR's format it misreads what the compiler writes. So it is never the one in use.
+  It makes a new one, which makes the next, and that has to make itself again,
+  byte for byte. `SelfBuild.ps1` compares two more generations.
 - **Hidden x86 assumptions** in the part that is used as it is. Tests 3, 4 and 6
   are there to find them.
 - **Upstream's library changes.** Each file that we replace whole can fall

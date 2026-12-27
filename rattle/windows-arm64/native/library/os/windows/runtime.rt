@@ -252,9 +252,12 @@ fn start_thread(entry: unsafe fn(*mut u8), argument: *mut u8, stack: usize) -> u
 }
 
 const MOST_STACK: u64 = 0xf000_0000;
+/// For a thread that asks for no size. Linux gives as much.
+const USUAL_STACK: u64 = 8 << 20;
 
 /// A frame here isn't the size that it is on Linux, so there is more room than was asked for.
 pub fn spawn(entry: unsafe fn(*mut u8), argument: *mut u8, stack: u64) -> bool {
+    let stack = if stack == 0 { USUAL_STACK } else { stack };
     let size = if stack > MOST_STACK / 4 { MOST_STACK } else { stack * 2 + (1 << 20) };
     let thread = start_thread(entry, argument, size as usize);
     if thread == 0 { return false; }

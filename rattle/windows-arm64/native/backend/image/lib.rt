@@ -102,7 +102,7 @@ impl Image {
     }
 
     /// Bytes of zeros. In `ZEROS`, they take no room in the file.
-    pub fn reserve(&mut self, section: u8, size: u32, align: u32) -> Place {
+    pub fn reserve(&mut self, section: u8, size: u64, align: u32) -> Place {
         self.note(section, align);
         if section != ZEROS {
             let place = self.add(section, &[], align);
@@ -111,8 +111,9 @@ impl Image {
             return place;
         }
         // A sum that is too large stays so, and `write` then refuses.
-        let offset = up(self.zeros as u64, align);
-        self.zeros = (offset + size as u64).min(u32::MAX as u64) as u32;
+        let most = u32::MAX as u64;
+        let offset = up(self.zeros as u64, align).min(most);
+        self.zeros = (offset + size.min(most)).min(most) as u32;
         Place { section, offset: offset as u32 }
     }
 

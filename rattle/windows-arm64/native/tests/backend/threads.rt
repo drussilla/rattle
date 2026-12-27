@@ -17,7 +17,18 @@ struct Letter {
 
 unsafe impl Sync for Letter {}
 
+/// Uses at least 1 KiB of stack for each level.
+#[inline(never)]
+fn deep(levels: u64) -> u64 {
+    let room = std::hint::black_box([levels; 128]);
+    if levels == 0 { return 0; }
+    deep(levels - 1) + (room[levels as usize % 128] == levels) as u64
+}
+
 fn main() {
+    // On Linux, a thread has 8 MiB unless it asks for another size.
+    println!("deep {}", thread::spawn(|| deep(7000)).join().unwrap());
+
     let (counter, sum) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new((0u64, 0u64))));
     let start = Arc::new(Barrier::new(THREADS as usize));
     let all: Vec<_> = (0..THREADS).map(|own| {

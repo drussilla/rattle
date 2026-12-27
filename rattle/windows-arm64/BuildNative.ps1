@@ -32,9 +32,12 @@ if ($ForLinux -and !$MirOnly) { throw '-ForLinux needs -MirOnly.' }
 $Source = (Resolve-Path -LiteralPath $Source).Path
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Directory, $PWD.Path)).FullName
-# Only files of an earlier run of this script are here.
+$main = [IO.Path]::GetFileNameWithoutExtension($Source).Replace('-','_')
+$executable = "$folder/$main.exe"
+# Only files of an earlier run of this script are here. If this one fails, none of them stays.
 [void][IO.Directory]::CreateDirectory("$folder/mir")
 Get-ChildItem -LiteralPath "$folder/mir" -File -Filter '*.mir' | Remove-Item
+foreach ($old in $executable, "$executable.new") { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old } }
 
 # The compiler gets paths from the rattle folder, so that its output does not
 # depend on where the repository is.
@@ -88,7 +91,6 @@ $lines = foreach ($it in $ordered.Values) {
     $kind = if ($it.Label -like 'library/*') { 'library' } else { 'crate' }
     '{0}|{1}|{2}|{3}' -f $it.Name, $file, $kind, (@($it.Dependencies | ForEach-Object { Get-CrateName $_ } | Select-Object -Unique) -join ',')
 }
-$main = [IO.Path]::GetFileNameWithoutExtension($Source).Replace('-','_')
 $needs = @('core','std') + @($Crate | ForEach-Object { Get-CrateName $_ }) | Select-Object -Unique
 $lines = @($lines) + "$main|$(Get-ShortPath $Source)|crate|$($needs -join ',')"
 $names.Add($main)
@@ -108,7 +110,7 @@ if ($MirOnly) { return [pscustomobject]@{ Mir="$folder/mir"; Manifest="$folder/m
 
 if (!$BackEnd) { $BackEnd = Get-BackEnd $Compiler }
 $files = $names | ForEach-Object { "$folder/mir/$_.mir" }
-$executable = "$folder/$main.exe"
-if (Test-Path $executable) { Remove-Item $executable }
-Invoke-Step 'rattle-arm64' { & $BackEnd $main $executable @files 2>&1 }
+# It has its name when all of it is there.
+Invoke-Step 'rattle-arm64' { & $BackEnd $main "$executable.new" @files 2>&1 }
+Move-Item -LiteralPath "$executable.new" -Destination $executable
 [pscustomobject]@{ Executable=$executable; Mir="$folder/mir"; Manifest="$folder/manifest.txt" }

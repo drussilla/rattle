@@ -120,17 +120,86 @@ function Build-Program([string]$Name) {
 
 # A program that needs what the back end lacks doesn't build, and the message names each function.
 function Test-Refused {
-    try { $built = Build-Program 'refused' } catch { $built = $null }
-    if ($built) { throw 'It was built.' }
-    $said = [IO.File]::ReadAllText("$root/refused.log")
+    $said = Get-Refusal 'refused'
     $upcast = 'it upcasts a `dyn`, or moves out of one'
     $reasons = @{ up=$upcast; eat=$upcast; wide='it has no code for one of its operations on vectors'
         rise='it uses [^ ]*, which is only known for any type, since it opens or upcasts a `dyn`' }
     foreach ($name in $reasons.Keys) {
         if ($said -cnotmatch "error: refused::$name[^ ]*: $($reasons[$name])") { throw "It says nothing of ${name}:`n$said" }
     }
-    if (Test-Path "$root/refused/refused.exe") { throw 'It left an executable.' }
     'each unsupported function is named'
+}
+
+# What the back end says of a program that it doesn't build. An executable from before doesn't stay.
+function Get-Refusal([string]$Name) {
+    [void][IO.Directory]::CreateDirectory("$root/$Name")
+    [IO.File]::WriteAllText("$root/$Name/$Name.exe", 'old')
+    try { $built = Build-Program $Name } catch { $built = $null }
+    if ($built) { throw "$Name was built." }
+    if (Test-Path "$root/$Name/*.exe*") { throw "$Name left an executable." }
+    [IO.File]::ReadAllText("$root/$Name.log")
+}
+
+function Test-Huge {
+    $said = Get-Refusal 'huge'
+    if (!$said.Contains('the executable is too large')) { throw "It says:`n$said" }
+    '5 GiB of zeros are refused'
+}
+
+# When Get-BackEnd makes a new rattle-arm64. A small world stands in for the compiler: a tool is a file that says
+# what made it.
+function Test-Fresh {
+    $world = "$root/fresh"
+    if (Test-Path $world) { Remove-Item $world -Recurse }
+    foreach ($folder in 'compiler/mir/src','library/core/src','windows-arm64/native/backend','windows-arm64/native/tests') {
+        [void][IO.Directory]::CreateDirectory("$world/$folder")
+        [IO.File]::WriteAllText("$world/$folder/lib.rt", '1')
+    }
+    $made = [Collections.Generic.List[string]]::new()
+    # Whether the first one misunderstands the compiler, so that each one that comes from it is different.
+    $state = @{ Broken = $false }
+    function New-FirstBackEnd([string]$Compiler, [string]$Program) {
+        $made.Add('first')
+        [void][IO.Directory]::CreateDirectory((Split-Path $Program))
+        [IO.File]::WriteAllText($Program, 'first')
+    }
+    function Build-BackEnd([string]$Compiler, [string]$Directory, [hashtable]$How) {
+        $made.Add('built')
+        [void][IO.Directory]::CreateDirectory($Directory)
+        [IO.File]::WriteAllText("$Directory/rattle_arm64.exe", "by $([IO.File]::ReadAllText($How.BackEnd))")
+        [pscustomobject]@{ Executable="$Directory/rattle_arm64.exe"; Mir=$Directory }
+    }
+    function Invoke-BackEnd([string]$Tool, [string]$Mir, [string]$Program) {
+        $text = if ($state.Broken) { "by $([IO.File]::ReadAllText($Tool))" } else { 'right' }
+        [IO.File]::WriteAllText($Program, $text)
+    }
+    function Assert-Made([string]$When, [string]$Wanted) {
+        $made.Clear()
+        $program = Get-BackEnd 'compiler' $world "$world/built"
+        if ("$made" -cne $Wanted) { throw "$When, it made '$made', not '$Wanted'." }
+        if ([IO.File]::ReadAllText($program) -cne 'right') { throw "$When, the result isn't what the new one makes." }
+    }
+    Assert-Made 'At first' 'first built'
+    Assert-Made 'With nothing new' ''
+    foreach ($file in 'compiler/mir/src/lib.rt','library/core/src/lib.rt','windows-arm64/native/backend/lib.rt') {
+        [IO.File]::WriteAllText("$world/$file", '22')
+        Assert-Made "After a change of $file" 'built'
+    }
+    [IO.File]::WriteAllText("$world/windows-arm64/native/tests/lib.rt", '22')
+    Assert-Made 'After a change of a test' ''
+    # This one is older than the last build.
+    [IO.File]::WriteAllText("$world/library/core/src/lib.rt", '333')
+    (Get-Item "$world/library/core/src/lib.rt").LastWriteTimeUtc = [datetime]'2020-01-01'
+    Assert-Made 'After an older file came back' 'built'
+    Remove-Item "$world/library/core/src/lib.rt"
+    Assert-Made 'Without a file' 'built'
+    $state.Broken = $true
+    [IO.File]::WriteAllText("$world/compiler/mir/src/lib.rt", '4444')
+    foreach ($time in 'Once', 'Again') {
+        $said = try { [void](Get-BackEnd 'compiler' $world "$world/built"); '' } catch { "$_" }
+        if (!$said.Contains('built/first')) { throw "$time with a broken first one, it says '$said'." }
+    }
+    'it is made when a source changes, and has to make itself again'
 }
 
 # Each way to stop has its message and its exit code.
@@ -186,7 +255,7 @@ if (!$BackEnd) { $BackEnd = Get-BackEnd $Compiler }
 $BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path
 
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
-    refused = { Test-Refused }; aborts = { Test-Aborts }; generated = { Test-Generated } }
+    refused = { Test-Refused }; huge = { Test-Huge }; fresh = { Test-Fresh }; aborts = { Test-Aborts }; generated = { Test-Generated } }
 foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads','vectors') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)

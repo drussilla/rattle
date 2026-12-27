@@ -205,7 +205,7 @@ fn make(cases: &[Case], path: &str) {
     let entry = image.add(CODE, code.bytes(), 4);
     let mut places = Vec::new();
     places.push(image.add(CONSTANTS, &operands, 16));
-    places.push(image.reserve(ZEROS, cases.len() as u32 * 16, 16));
+    places.push(image.reserve(ZEROS, cases.len() as u64 * 16, 16));
     places.push(image.reserve(ZEROS, 4, 4));
     for name in ["GetStdHandle", "WriteFile", "ExitProcess"] {
         let slot = image.import("kernel32", name);

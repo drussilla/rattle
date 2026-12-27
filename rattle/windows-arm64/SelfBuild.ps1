@@ -2,7 +2,9 @@
 # Let the Rattle compiler build itself. Compiler is the rattle-build.exe that
 # `stage0/TestCompilerCrate.ps1 driver` makes. It builds generation 2, which builds
 # generation 3. Both have to write the same MIR for every crate, byte for byte. The back end,
-# rattle-arm64, is built in each generation too, by the one before.
+# rattle-arm64, is built in each generation too. Both tools of a generation come from both of the
+# one before, so a back end always reads what a compiler of its own generation wrote. If the ones
+# to start with are from older sources, the generations can differ. Then start again with the last.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
@@ -23,9 +25,8 @@ foreach ($generation in 2,3) {
     Write-Host "Generation $generation"
     $backEnds += & "$PSScriptRoot/BuildNative.ps1" "$PSScriptRoot/native/rattle-arm64.rt" -Compiler $Compiler -BackEnd $BackEnd `
         -Crate 'windows/program','compiler/backend/codegen','compiler/encoding' -Directory "$Directory/back end $generation"
-    $BackEnd = $backEnds[-1].Executable
     $built += & "$PSScriptRoot/BuildNative.ps1" $source -Compiler $Compiler -BackEnd $BackEnd -Crate $crates -Directory "$Directory/generation $generation"
-    $Compiler = $built[-1].Executable
+    $Compiler, $BackEnd = $built[-1].Executable, $backEnds[-1].Executable
 }
 function Get-Hashes([string]$Folder) {
     $all = [ordered]@{}

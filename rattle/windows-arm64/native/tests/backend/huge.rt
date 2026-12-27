@@ -1,0 +1,12 @@
+//! Zeros that no executable has room for. In 32 bits, their number looks like 1 GiB.
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static ZEROS: [AtomicU8; 5 << 30] = [const { AtomicU8::new(0) }; 5 << 30];
+
+fn main() {
+    let last = std::hint::black_box(ZEROS.len()) - 1;
+    ZEROS[last].store(9, Ordering::SeqCst);
+    println!("{}", ZEROS[last].load(Ordering::SeqCst));
+}
