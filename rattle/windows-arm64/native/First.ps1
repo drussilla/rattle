@@ -19,7 +19,7 @@ function Get-BackEnd([string]$Compiler, [string]$Rattle = "$PSScriptRoot/../..",
                 Invoke-BackEnd "$folder/next.exe" $built.Mir "$folder/again.exe"
                 if ((Get-FileHash "$folder/next.exe").Hash -cne (Get-FileHash "$folder/again.exe").Hash) { throw 'The new rattle-arm64 made another one from its own sources.' }
             } catch {
-                throw "$_`nIf the sources are right, the first rattle-arm64 is too old for this compiler. Give -BackEnd, or delete $Native/first, and it is made again in about half an hour."
+                throw "$_`nIf the sources are right, the first rattle-arm64 is too old for this compiler. Give -BackEnd, or delete $Native/first, and it is made again. That takes half an hour, or two hours if Stage 0 made the compiler."
             }
             Remove-Item "$folder/again.exe"
             Move-Item "$folder/next.exe" $program -Force
@@ -63,7 +63,7 @@ function New-FirstBackEnd([string]$Compiler, [string]$Program) {
         $entry.Write([Text.Encoding]::ASCII.GetBytes("rattle_arm64`n"))
         foreach ($file in Get-ChildItem "$($reads.Mir)/*.mir" | Sort-Object Name) { $entry.Write([IO.File]::ReadAllBytes($file.FullName)) }
     } finally { $entry.Dispose() }
-    Write-Host 'The interpreter makes the first rattle-arm64. That happens once, and takes about half an hour.'
+    Write-Host 'The interpreter makes the first rattle-arm64. That happens once. It takes half an hour, or two hours if Stage 0 made the compiler.'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $made = "$folder/made.exe"
     & $Compiler --interpret rattle_arm64 "$folder/input.bin" $made @((Get-ChildItem "$($runs.Mir)/*.mir").FullName) 2>&1 | ForEach-Object { Write-Host $_ }

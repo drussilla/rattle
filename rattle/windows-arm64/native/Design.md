@@ -272,8 +272,9 @@ Each part is first tested with a known one on the other side.
 6. **From sources.** Done, but Stage 0 doesn't build the back end. The compiler
    has an interpreter, which computes constants, and Stage 0 builds that anyway.
    So `rattle-build --interpret` runs the back end's MIR, and what that compiles
-   is the back end itself. It takes 34 minutes, once. `mir-native` is deleted, and
-   `BuildNative.ps1` calls neither `rustc` nor clang.
+   is the back end itself. It takes 2 hours, once, or 34 minutes with a compiler
+   that built itself. `mir-native` is deleted, and `BuildNative.ps1` calls neither
+   `rustc` nor clang.
 
 ## Risks
 

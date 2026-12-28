@@ -28,9 +28,9 @@ $last = ./SelfBuild.ps1 -Compiler $first.Executable
 | Generation | Compiled by | Time |
 |---|---|---|
 | 1 | Stage 0, the reference front end in AnTT | hours from nothing, about 15 minutes if only the program changed |
-| The first back end | generation 1's interpreter | 34 minutes, once |
-| 2 | generation 1 | 25 s |
-| 3 | generation 2 | 10 s |
+| The first back end | generation 1's interpreter | 2 hours, once |
+| 2 | generation 1 | 38 s |
+| 3 | generation 2 | 7 s |
 
 [SelfBuild.ps1](SelfBuild.ps1) makes generations 2 and 3 of the compiler and of
 the back end. It requires the same MIR for each of the compiler's 42 crates
