@@ -1,0 +1,13 @@
+//! Uses `shapes`, and looks into an empty vector if it gets an argument.
+
+use shapes::{Shape, Square, seven, total};
+
+fn main() {
+    let shapes = vec![Square(seven()), Square(1)];
+    let one: Box<dyn Shape + Drop> = Box::new(Square(5));
+    println!("{} {}", total(&shapes), one.area());
+    if std::env::args().len() > 1 {
+        let empty: Vec<u8> = Vec::new();
+        println!("{}", empty.first().unwrap());
+    }
+}

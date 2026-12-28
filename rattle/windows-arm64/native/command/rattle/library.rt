@@ -1,0 +1,74 @@
+//! The library that is beside this program, for a build that names none.
+
+use cli::disk;
+use files::{Disk, Files};
+use std::io;
+
+/// What the paths of     let Some(folder) = program.parent().and_then(|it| it.to_str()) else {s files start with, in panics too, wherever it really is. No file of Windows has a `<`.
+const PREFIX: &str = "<library>/";
+/// It has a line for each crate, as `build` takes it, with paths from the folder.
+const LIST: &str = "crates.txt";
+
+/// The system's files, and the library's by their short names.
+#[derive(Clone, Copy)]
+pub struct Place;
+
+impl Files for Place {
+    ghost files = { λ _ _. None };
+
+    ghost is_complete = { λ _. ⊥ };
+
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        match path.strip_prefix(PREFIX) {
+            Some(rest) => Disk.read(&format!("{}/{}", folder()?, rest)),
+            None => Disk.read(path),
+        }
+    }
+}
+
+fn folder() -> io::Result<String> {
+    let program = std::env::current_exe()?;
+    let (Some(folder), true) = (program.parent().and_then(|it| it.to_str()), true) else {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    };
+    Ok(format!("{folder}/library"))
+}
+
+/// Puts the library's crates before those that a build lists, if that neither names library crates nor has
+/// one of their names.
+pub fn add(words: &mut Vec<String>) -> Result<(), String> {
+    let is_build = matches!(words.first(), Some(step) if step.as_str() == "build");
+    if !is_build || words.iter().any(|it| it.as_str() == "--library-crates") {
+        return Ok(());
+    }
+
+    let folder = folder().map_err(|error| format!("error: can't tell where this program is: {error}"))?;
+    let path = format!("{folder}/{LIST}");
+    let Ok(text) = std::fs::read_to_string(path.as_str()) else {
+        return Err(format!(
+            "error: can't read {path}, so list the library's crates and name them with `--library-crates`"
+        ));
+    };
+    let (mut names, mut crates) = (String::new(), Vec::new());
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once('=') else {
+            return Err(disk::damaged(&path));
+        };
+        let start = format!("{name}=");
+        if words.iter().any(|it| it.starts_with(start.as_str())) {
+            return Ok(());
+        }
+        if !names.is_empty() {
+            names.push(',');
+        }
+        names.push_str(name);
+        crates.push(format!("{name}={PREFIX}{rest}"));
+    }
+
+    let own = words.split_off(1);
+    words.push(String::from("--library-crates"));
+    words.push(names);
+    words.extend(crates);
+    words.extend(own);
+    Ok(())
+}

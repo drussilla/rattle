@@ -5,7 +5,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory,Position=0)][string]$Source,
-    [Parameter(Mandatory)][string]$Compiler,
+    # Not needed with Command.
+    [string]$Compiler,
+    # A rattle.exe, which then does all of it. Without it, there are two tools.
+    [string]$Command,
     # Labels as in BUILD.bazel. library/std is always there.
     [string[]]$Crate = @(),
     [Parameter(Mandatory)][string]$Directory,
@@ -28,9 +31,12 @@ $rattle = (Resolve-Path "$win/..").Path
 . "$win/native/Compiler.ps1"
 . "$win/native/Backend.ps1"
 . "$win/native/First.ps1"
+. "$win/native/command/Command.ps1"
 if ($ForLinux -and !$MirOnly) { throw '-ForLinux needs -MirOnly.' }
+if ($Command -and $MirOnly) { throw 'A command writes no MIR here.' }
+if (!$Command -and !$Compiler) { throw 'Give -Compiler or -Command.' }
 $Source = (Resolve-Path -LiteralPath $Source).Path
-$Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+if ($Command) { $Command = (Resolve-Path -LiteralPath $Command).Path } else { $Compiler = (Resolve-Path -LiteralPath $Compiler).Path }
 $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Directory, $PWD.Path)).FullName
 $main = [IO.Path]::GetFileNameWithoutExtension($Source).Replace('-','_')
 $executable = "$folder/$main.exe"
@@ -76,6 +82,12 @@ if ($Crate -match '^(compiler|windows)/') {
         foreach ($label in $copy.Roots.Keys) { $roots[$label] = Get-ShortPath $copy.Roots[$label] }
         foreach ($label in $copy.Dependencies.Keys) { $replaced[$label] = $copy.Dependencies[$label] }
     }
+    if ($Crate -contains 'compiler/cli') {
+        $copy = New-WindowsCommand "$win/build/native/command" $stand
+        foreach ($label in $copy.Roots.Keys) { $roots[$label] = Get-ShortPath $copy.Roots[$label] }
+        $replaced[$codegen] = @($replaced[$codegen]) + 'compiler/backend/link' + 'compiler/backend/runtime'
+        $Source = $copy.Main
+    }
 }
 $ordered = [ordered]@{}
 foreach ($label in @('library/std') + $Crate) {
@@ -101,6 +113,16 @@ function Invoke-Step([string]$Step, [scriptblock]$Command) {
     & $Command | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) { throw "$Step failed ($LASTEXITCODE)." }
     Write-Host ('{0} took {1:n1} s' -f $Step, $clock.Elapsed.TotalSeconds)
+}
+if ($Command) {
+    $library = @($ordered.Values | Where-Object Label -like 'library/*' | ForEach-Object Name) -join ','
+    $words = foreach ($line in $lines) { $name, $file, $null, $below = $line.Split('|'); (@("$name=$file") + $below | Where-Object { $_ }) -join ',' }
+    Push-Location $rattle
+    # Invoke-Step has a Command of its own.
+    $tool = $Command
+    try { Invoke-Step 'rattle build' { & $tool build --unproved --crate-name $main --output (Get-ShortPath $executable) --library-crates $library @words 2>&1 } }
+    finally { Pop-Location }
+    return [pscustomobject]@{ Executable=$executable; Manifest="$folder/manifest.txt" }
 }
 Push-Location $rattle
 try { Invoke-Step 'Rattle' { & $Compiler (Get-ShortPath "$folder/manifest.txt") (Get-ShortPath "$folder/mir") 2>&1 } }

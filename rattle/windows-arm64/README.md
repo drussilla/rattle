@@ -3,13 +3,40 @@
 This is a small compiler for a subset of Rattle syntax. AnTT checks the A64
 instructions and execution result for each submitted program. The PowerShell
 driver uses LLVM MinGW to assemble and link an ARM64 Windows console executable.
-The self-hosted compiler still emits x86-64 Linux code. The Windows
-experiment uses separate drivers and keeps the Linux verification theorem.
+Those drivers are separate from upstream's compiler, and the Linux verification
+theorem stays as it is.
 
-The compiler's front end [builds itself on Windows ARM64](Bootstrap.md#the-compiler-builds-itself),
-with a standard library that calls Windows directly. LLVM makes the machine
-code, and proofs aren't checked. The [bootstrap report](Bootstrap.md) has
-the details, and what is left.
+The compiler itself also runs here. It [builds itself on Windows ARM64](Bootstrap.md#the-compiler-builds-itself),
+with a standard library that calls Windows directly and a back end written in
+Rattle, but it checks no proofs. The [bootstrap report](Bootstrap.md) has the
+details, and what is left.
+
+### The `rattle` command
+
+`rattle.exe` has upstream's command line, without the steps that need the prover or
+the optimizer. Build it with the compiler that a finished
+[self-build](Bootstrap.md#the-compiler-builds-itself) made, and test it:
+
+```powershell
+$built = ./BuildCommand.ps1 -Compiler $last.Executable
+./TestCommand.ps1 -Command $built.Executable
+```
+
+The folder `build/command` then has `rattle.exe` and `library`. Keep the two together.
+They need nothing else, so they can be copied to another ARM64 machine.
+
+```powershell
+rattle build --unproved --crate-name hello --output hello.exe hello=main.rt,core,std
+```
+
+- Without `--library-crates`, a build uses the library beside the program. On Linux,
+  and here too if you like, each build names the library's crates instead.
+- The program is trusted: its types and borrows are checked, its contracts aren't.
+  `--unproved` is required for that reason.
+- `logic`, `contracts`, `theorem`, `typing`, `verdict`, `object`, `imports`, `link`,
+  `-O3`, `--baseline`, `--incremental` and `--watch` are errors.
+- `rattle.exe --help` lists the rest. [Design-Command.md](native/Design-Command.md)
+  explains how the command is made from upstream's source.
 
 ### Compile with a front end and backend written in Rattle
 

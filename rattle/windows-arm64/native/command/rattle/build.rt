@@ -1,0 +1,146 @@
+//! A whole program's build in one process. It checks no proof, so it gives no verdict.
+//!
+//! The crates are read and checked as upstream does it. Then the back end gets the MIR of all of them, with that
+//! of the crates that are already built.
+
+mod crates;
+mod jobs;
+mod schedule;
+
+use crate::interpret::can_be_main;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::{disk, messages, steps};
+use codegen::{Named, Unit};
+use crates::Crate;
+use jobs::Compiled;
+use limits::CRATES_PER_OPENING_THREAD;
+use link_versions::Versions;
+use mir_library::Bodies;
+use pool::{Pool, Started};
+use schedule::{STEPS_PER_CRATE, Schedule};
+use std::io::Write;
+
+/// The pool may grow to `most_threads`.
+pub fn build(arguments: &Arguments<'_>, pool: &Pool, started: &Started, most_threads: usize) -> Result<(), String> {
+    let listed = crates::parse(&arguments.inputs, arguments)?;
+    lend_together(arguments, &listed, pool, started, most_threads)
+}
+
+/// The borrow checker can only shorten a parameter's inner lifetime, so this is a function.
+fn lend_together(
+    arguments: &Arguments<'_>,
+    listed: &[Crate<'_>],
+    pool: &Pool,
+    started: &Started,
+    most_threads: usize,
+) -> Result<(), String> {
+    build_listed(arguments, &*listed, pool, &*started, most_threads)
+}
+
+fn build_listed<'a>(
+    arguments: &Arguments<'_>,
+    listed: &'a [Crate<'a>],
+    pool: &Pool,
+    started: &'a Started,
+    most_threads: usize,
+) -> Result<(), String> {
+    let mut schedule = Schedule::new(arguments.limits, arguments.effort(), arguments.level());
+    let mut build = Build { versions: Vec::new(), bodies: Vec::new() };
+    if pool.threads() == 1 {
+        for it in listed {
+            schedule.add(it);
+            schedule = pool.work_off(schedule, STEPS_PER_CRATE);
+            build.keep_all(schedule.take_finished()?)?;
+        }
+    } else {
+        pool.grow(most_threads.min(listed.len() / CRATES_PER_OPENING_THREAD), started);
+        schedule.let_grow(started, pool.threads(), most_threads);
+        for it in listed {
+            schedule.add(it);
+        }
+        schedule = pool.work_off(schedule, listed.len().saturating_mul(STEPS_PER_CRATE));
+        build.keep_all(schedule.take_finished()?)?;
+    }
+    steps::check_versions(&build.versions)?;
+    write_executable(arguments, &build.bodies)?;
+    disk::note("this build checks no proof, so no theorem covers it")
+}
+
+#[derive(Drop)]
+struct Build {
+    /// Those of the crates that are already built.
+    versions: Vec<Versions>,
+    /// The MIR of every crate.
+    bodies: Vec<Bodies>,
+}
+
+impl Build {
+    fn keep_all(&mut self, outcomes: Vec<Result<Compiled, String>>) -> Result<(), String> {
+        for outcome in outcomes {
+            match outcome? {
+                Compiled::ToOptimize(bodies, _) => self.bodies.push(bodies),
+                Compiled::BuiltBodies(versions, bodies) => {
+                    self.versions.push(versions);
+                    self.bodies.push(bodies);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_executable(arguments: &Arguments<'_>, bodies: &[Bodies]) -> Result<(), String> {
+    let (mut crates, mut foreign) = (Vec::new(), Vec::new());
+    for it in bodies {
+        crates.push(unit_of(it)?);
+        foreign.append(&mut it.foreign().to_vec());
+    }
+    for unit in &crates {
+        crate::foreign::check_ids(unit, &foreign)?;
+    }
+    steps::check_ids(&crates, arguments.crate_name)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let has_main = |unit: &Unit| {
+        unit.functions().iter().any(|it| it.id() == main && can_be_main(&it.item().get()))
+    };
+    if !crates.iter().any(has_main) {
+        let name = format!("{}::main", arguments.crate_name);
+        return Err(format!("error: {}", messages::no_main(&name)));
+    }
+
+    let fuel = arguments.fuel.unwrap_or(limits::DEFAULT_FUEL);
+    let message = match program::build_with(&crates, arguments.crate_name, fuel, arguments.limits) {
+        Ok(bytes) => return write(arguments.output, &bytes),
+        Err(message) => message,
+    };
+    // The back end knows such a function only by its id.
+    if let Some(name) = Bodies::undefined(bodies, main) {
+        return Err(format!("error: {}", messages::undefined(name.as_str())));
+    }
+    if foreign.is_empty() {
+        return Err(format!("error: {message}"));
+    }
+    Err(format!("error: {message}\nnote: this command can't link foreign code"))
+}
+
+fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let (mut file, partial) = disk::begin_executable(path)?;
+    let outcome = file.write_all(bytes).map_err(|error| disk::cannot("write", path, &error));
+    disk::end_executable(path, file, &partial, outcome)
+}
+
+fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for it in bodies.functions() {
+        let Some(source) = &it.source else {
+            return Err(format!("error: no input has the body of `{}`", it.name.as_str()));
+        };
+        functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+    }
+    for it in bodies.declarations() {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    Ok(Unit::new(functions, declarations))
+}

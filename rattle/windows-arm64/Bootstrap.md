@@ -34,7 +34,9 @@ $last = ./SelfBuild.ps1 -Compiler $first.Executable
 
 [SelfBuild.ps1](SelfBuild.ps1) makes generations 2 and 3 of the compiler and of
 the back end. It requires the same MIR for each of the compiler's 42 crates
-and the same executables, byte for byte.
+and the same executables, byte for byte. Then they build
+[the `rattle` command](README.md#the-rattle-command), which builds itself twice,
+also with the same bytes.
 
 [rattle-build.rt](stage0/bootstrap/rattle-build.rt) is the program in all
 three. It runs the compiler's [driver](../compiler/driver/src/lib.rt) on the
@@ -1102,15 +1104,12 @@ It cannot diagnose a failure before name resolution.
 
 ## Next milestones
 
-1. **Build the command line.** `rattle-build` is a small program around the
-   driver. The upstream [command](../compiler/cli/rattle) also resolves
-   packages, keeps outputs and starts other steps.
-2. **Generate Windows code in Rattle.** The [driver](../compiler/driver/src/outputs.rt)
-   selects `X64Linux` and the [backend](../compiler/backend/codegen/src/program.rt)
-   selects Linux startup. The [ARM64 backend](stage0/bootstrap/arm64) here
-   covers a small subset. [rattle-arm64](native/rattle-arm64.rt) covers the
-   compiler, but `rattle` doesn't call it, and it refuses some rare operations
+1. **Check the proofs.** The full compiler links a Rust AnTT image through
+   the upstream Linux build. That integration needs a Windows equivalent.
+2. **Complete the library.** Programs that use sockets, signals, pipes or the
+   owners of files don't build.
+3. **Compile what is still refused.** The back end declines some rare operations
    that no part of the compiler uses. [Design.md](native/Design.md#what-it-compiles)
    lists them.
-3. **Check the proofs.** The full compiler links a Rust AnTT image through
-   the upstream Linux build. That integration needs a Windows equivalent.
+4. **Optimize, and build incrementally.** [The `rattle` command](README.md#the-rattle-command)
+   has no `-O3`, `--incremental` or `--watch`.

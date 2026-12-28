@@ -35,8 +35,9 @@ are deleted.
 - What `linux.c` lacked: sockets, signals, pipes and owners of files.
 - What the quick generator declines and neither the compiler nor its library
   uses. See [What it compiles](#what-it-compiles).
-- The optimizing generator, debug information, unwind tables, and the full
-  command in `compiler/cli/rattle`.
+- The optimizing generator, debug information and unwind tables. The full command
+  in `compiler/cli/rattle` wasn't a goal either, and came later. See
+  [Design-Command.md](Design-Command.md).
 
 ## What would make it a failure
 

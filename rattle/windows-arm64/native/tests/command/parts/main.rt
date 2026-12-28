@@ -1,0 +1,8 @@
+//! A crate of several files, which are found from the path of this one.
+
+mod deep;
+mod side;
+
+fn main() {
+    println!("{} {}", deep::inner::one(), side::two());
+}

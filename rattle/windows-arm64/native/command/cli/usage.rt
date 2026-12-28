@@ -1,0 +1,81 @@
+//! What this command can do, in the words of upstream's usage.
+
+pub const USAGE: &str = "\
+usage: rattle STEP --crate-name NAME --output FILE [OPTION]... INPUT...
+
+steps:
+  build NAME=ROOT[,DEPENDENCY]...
+                          compile these crates and link them, with no proofs; for a crate that is
+                          already built, ROOT is the .rti beside its .rtc and .rtb
+  interface ROOT          write what other crates are checked against
+  codegen-interface ROOT  write the layouts that other crates' code needs
+  shims ROOT              write the source that the crate's extern \"Rust\" blocks call
+  mir ROOT                write the crate's MIR
+  bodies ROOT             write the crate's MIR, for build and export
+  export BODIES           write the generic and inline bodies that other crates may copy
+  interpret MIR...        interpret the crate's main, print its output and write how it ended; it
+                          can't call Windows
+  expand ROOT             write what the crate's macros write outside its bodies, for a reader
+  test-list ROOT          write each test's id and name, and how it has to end
+
+A build that has no --library-crates uses the standard library in the folder `library` beside this
+program. Its crates are core, os, access, global, alloc, heap and std. So this makes a program:
+
+  rattle build --unproved --crate-name hello --output hello.exe hello=main.rt,core,std
+
+options:
+  --unproved                allow an executable with no verdict; build requires this
+  --tests                   keep the crate's tests, for the harness to call
+  --if-io-tests INTERFACE   only write an empty file, unless one of the interfaces so given has a
+                            test with `io` clauses; this is for those tests' harness
+  --library-crates NAME,... the crates that are the standard library's, and so can declare
+                            intrinsics, system calls and lang items
+  --feature CRATE/NAME      make `cfg(feature = \"NAME\")` hold in that crate's `.rs` files
+  --no-debug-assertions CRATE
+                            make `cfg(debug_assertions)` fail in that crate's `.rs` files, and
+                            skip their `debug_assert!`s
+  --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
+                            end later, and nothing else changes
+  --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
+  --interface FILE          the interface of a dependency
+  --codegen-interface FILE  the codegen interface of a dependency
+  --codegen-output FILE     where the interface step also writes the codegen interface
+  --export-output FILE      where the bodies step also writes what `export` would
+  --fuel COUNT              how many times its size a build's function may have specialized
+                            (default: 1024)
+  --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
+  --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
+
+the limit, which has to be the same in every step for one program:
+  --max-type-depth COUNT          how deeply types can nest by value, and how long a chain of
+                                  associated types can be; a search for an impl goes this deep,
+                                  or 128 deep if that is more (default: 128)
+
+how much work a step that reads source does before it refuses the crate, which should be the
+same in every step for one crate:
+  --search-depth COUNT              how far to search for an impl or through Deref. It also scales
+                                    how large a type may be, and is never less than
+                                    --max-type-depth (default: 128)
+  --max-macro-depth COUNT           how deeply macros nest, and rounds of expansion (default: 128)
+  --max-macro-steps COUNT           steps of matching and bytes of output, for one item's macros
+                                    (default: 4194304)
+  --max-expanded-bytes BYTES        memory for the items that macros write (default: 1 GiB)
+  --max-implied-bounds COUNT        supertraits of a trait, and bounds in a contract, counting each
+                                    way to reach one (default: 1024)
+  --max-nested-solvers COUNT        impls in a row that each need the next one's supertraits to find
+                                    their own (default: 8)
+  --max-nested-screenings COUNT     how deeply telling impls apart by their bounds may nest
+                                    (default: 2)
+  --max-guarded-alternatives COUNT  ways to choose among the |s of a pattern with a guard
+                                    (default: 256)
+  --max-foreign-types COUNT         types in a C function's signature and fields (default: 65536)
+  --max-copied-static-bytes BYTES   MIR that a static copies from its variables (default: 256 MiB)
+  --max-constant-steps COUNT        steps to compute one constant (default: 10000000)
+
+limits of the interpreter; the last three also hold for constants:
+  --max-interpreted-steps COUNT        steps of the interpret step (default: 100000000)
+  --max-interpreted-call-depth COUNT   how deeply calls nest (default: 100000)
+  --max-interpreted-block-bytes BYTES  the largest block of memory (default: 1 GiB)
+  --max-interpreted-elements COUNT     the parts of one value (default: 16777216)
+
+This is the command for Windows on ARM64. It has no prover and no optimizer.";

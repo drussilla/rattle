@@ -1,0 +1,5 @@
+//! Has an error in its third line.
+fn main() -> u8 {
+    let it: u8 = "text";
+    it
+}

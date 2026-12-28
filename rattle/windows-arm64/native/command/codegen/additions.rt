@@ -1,0 +1,8 @@
+//! What the command needs besides, without the code generator for x86-64.
+
+use runtime::RuntimeConfig;
+
+/// Only Linux's programs take these sizes. The command refuses the options that change them.
+pub fn runtime_config() -> RuntimeConfig {
+    RuntimeConfig::new(0)
+}

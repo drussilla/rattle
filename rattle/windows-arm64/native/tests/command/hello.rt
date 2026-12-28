@@ -1,0 +1,10 @@
+//! Prints its arguments, and returns how many there are.
+
+fn main() -> u8 {
+    let mut count = 0u8;
+    for it in std::env::args().skip(1) {
+        println!("hello {}", it);
+        count += 1;
+    }
+    count
+}

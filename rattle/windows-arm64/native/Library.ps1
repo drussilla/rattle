@@ -26,7 +26,7 @@ function Read-Sources([string]$Folder) {
 
 # Upstream's version of each file that ours replaces is in upstream.txt with its hash,
 # so that no change there goes unnoticed.
-function Assert-Upstream([Collections.Specialized.OrderedDictionary]$Replaced, [string]$List) {
+function Assert-Upstream([Collections.Specialized.OrderedDictionary]$Replaced, [string]$List, [string]$Folder = "native/library") {
     $known = @{}
     foreach ($line in [IO.File]::ReadAllLines($List)) {
         $hash, $path = $line -split ' ', 2
@@ -34,7 +34,7 @@ function Assert-Upstream([Collections.Specialized.OrderedDictionary]$Replaced, [
     }
     foreach ($path in $Replaced.Keys) {
         if ($known[$path] -cne (Get-TextHash $Replaced[$path])) {
-            throw "Upstream changed $path. Port the change to native/library, then update upstream.txt."
+            throw "Upstream changed $path. Port the change to $Folder, then update upstream.txt."
         }
     }
     foreach ($path in $known.Keys) {

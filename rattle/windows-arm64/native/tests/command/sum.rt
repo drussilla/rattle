@@ -1,0 +1,9 @@
+//! Needs no system, so the interpreter can run it with any library.
+
+fn main() -> u8 {
+    let mut sum = 0u8;
+    for it in 0..7u8 {
+        sum += it * 2;
+    }
+    sum
+}

@@ -27,7 +27,12 @@ const CODE_ALIGN: u32 = 16;
 
 /// The bytes of an executable that runs the `main` of the crate with this name, or what is wrong.
 pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
-    let mut items = ItemMap::new(CompilationConfig::default());
+    build_with(units, name, specializer::DEFAULT_FUEL, CompilationConfig::default())
+}
+
+/// The same, with how many times its size a function may have specialized, and the limits of its types.
+pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConfig) -> Result<Vec<u8>, String> {
+    let mut items = ItemMap::new(limits);
     let mut shelf = Shelf::new();
     let mut calls = SystemCalls::new();
     for unit in units {
@@ -48,7 +53,7 @@ pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
             });
         }
     }
-    let library = Library::new(&shelf, Vec::new(), CompilationConfig::default());
+    let library = Library::new(&shelf, Vec::new(), limits);
     if library.clash().is_some() {
         return Err(String::from("two items have the same id"));
     }
@@ -74,7 +79,7 @@ pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
         callees: HashMap::new(),
         problems: Vec::new(),
     };
-    program.finish(start)
+    program.finish(start, fuel)
 }
 
 #[derive(Drop)]
@@ -97,9 +102,9 @@ struct Program<'a> {
 }
 
 impl<'a> Program<'a> {
-    fn finish(self, start: ItemId) -> Result<Vec<u8>, String> {
+    fn finish(self, start: ItemId, fuel: u32) -> Result<Vec<u8>, String> {
         let mut it = self;
-        let mut session = Session::new(ItemId::root("rattle-arm64"), it.library, Policy::new(specializer::DEFAULT_FUEL));
+        let mut session = Session::new(ItemId::root("rattle-arm64"), it.library, Policy::new(fuel));
         it.need(Symbol::Function(start), "Windows");
         while let Some((symbol, by)) = it.pending.pop() {
             if it.place_of(symbol).is_none() {

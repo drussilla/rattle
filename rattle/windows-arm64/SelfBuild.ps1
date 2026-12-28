@@ -5,6 +5,7 @@
 # rattle-arm64, is built in each generation too. Both tools of a generation come from both of the
 # one before, so a back end always reads what a compiler of its own generation wrote. If the ones
 # to start with are from older sources, the generations can differ. Then start again with the last.
+# At the end, they build the command, rattle.exe, which then builds itself twice.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
@@ -42,5 +43,12 @@ $different = @($first.Keys | Where-Object { $first[$_] -cne $second[$_] })
 if ($different) { throw "The generations differ in $($different -join ', ')." }
 if ((Get-FileHash -LiteralPath $built[0].Executable).Hash -cne (Get-FileHash -LiteralPath $built[1].Executable).Hash) { throw 'The executables differ.' }
 if ((Get-FileHash -LiteralPath $backEnds[0].Executable).Hash -cne (Get-FileHash -LiteralPath $backEnds[1].Executable).Hash) { throw 'The back ends differ.' }
+# The whole command: by those two tools, and then by itself.
+$commands = @(& "$PSScriptRoot/BuildCommand.ps1" -Compiler $Compiler -BackEnd $BackEnd -Directory "$Directory/command 1")
+foreach ($number in 2,3) {
+    $commands += & "$PSScriptRoot/BuildCommand.ps1" -Command $commands[-1].Executable -Directory "$Directory/command $number"
+}
+if (@($commands | ForEach-Object { (Get-FileHash -LiteralPath $_.Executable).Hash } | Select-Object -Unique).Count -ne 1) { throw 'The commands differ.' }
+Write-Host "rattle.exe built itself twice, with the same result: $($commands[-1].Executable)"
 Write-Host "Both generations wrote the same MIR for $($first.Count) crates, and have the same compiler and back end."
 $built[1]
