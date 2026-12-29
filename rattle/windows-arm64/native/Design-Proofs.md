@@ -97,7 +97,7 @@ On a machine with 16 GB that other programs shared, on 2026-12-29:
 - The logic is accepted, and all seven crates of the library are proved. Upstream leaves some of their modules unproved, and
   `Prove.ps1` lists those.
 - `core` took 486 s with one thread and committed up to 9.9 GB. `std` took 421 s, and up to 9.8 GB. With two
-  threads, `core` didn't fit. Windows has to be free to grow its page file.
+  threads, `core` was stopped by hand when memory got short, so whether it fits is open. Windows has to be free to grow its page file.
 - `tests/programs/cat` is proved and has a verdict, which took 42 s once the library was proved.
 - [TestProve.ps1](../TestProve.ps1) changes [sift](tests/prove/sift), a small crate, in seven ways, and each is refused in the
   step and for the reason that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom
