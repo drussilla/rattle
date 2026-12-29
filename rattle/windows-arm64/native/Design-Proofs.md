@@ -111,9 +111,15 @@ On a machine with 16 GB that other programs shared, on 2026-12-29:
   and a type error. With `-Whole`, so are a `cat` that returns the wrong status, a verdict that lacks one
   crate's theorem, machine code that gives another register, and machine code for a body with effects. A wrong program
   among others is found, and the others still get their verdicts.
+- [ProveVariants.ps1](../ProveVariants.ps1) runs upstream's `tests/programs/variants.sh`, which edits its programs in ways that have to
+  fail, each for a reason that it gives, and in harmless ways that still have to prove. All 370 cases of 44 programs came
+  out as it says: 266 were refused and 104 proved. That took 71 minutes with two at once, and 9 more for `guard` by itself,
+  which proves `std` again. The script edits a copy of upstream's: it takes the library's results from `Prove.ps1`,
+  copies less and uses fewer threads. `TestProve.ps1 -Whole` checks that it reports a case that isn't so.
 
-**Not checked here:** the compiler's own proofs, and the wrong versions of these programs that upstream's `variants.sh`
-has. Three programs with AVX-512 have a second build without it (`avx512.v3`, `avx512_copies.v3` and `floats.v3`),
+**Not checked here:** the compiler's own proofs. Of `variants.sh`, those of `assuming`, which need its C as built for Linux, and
+three runs of a changed `cp`, which is a program for Linux. `library_variants.sh` and `cells` have more, which upstream's own test
+doesn't run either. Three programs with AVX-512 have a second build without it (`avx512.v3`, `avx512_copies.v3` and `floats.v3`),
 whose verdicts were not made. No program was run on Linux.
 
 ## Order of work

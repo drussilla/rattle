@@ -92,6 +92,17 @@ if ($Whole) {
     if ($LASTEXITCODE -eq 0 -or $said -cnotmatch 'verdict windows-arm64\S+/importing ' -or $said -cnotmatch 'FAILED  windows-arm64\S+/operations ' -or
         !$said.Contains('1 programs have a verdict, and 0 libraries are proved')) { throw "One of two programs should fail, but:`n$said" }
     Write-Host 'A wrong program among others is found.'
+
+    # Upstream's wrong versions of a program are refused for the reasons that it gives, and its harmless ones pass.
+    $said = (& pwsh -NoProfile -File "$PSScriptRoot/ProveVariants.ps1" -Prover $Prover -Name macros 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !$said.Contains('4 cases of 1 programs are as upstream says.')) { throw "Upstream's versions of macros should be as it says, but:`n$said" }
+    Write-Host "Upstream's wrong versions of a program are refused."
+    # A case that isn't so has to be found, whichever way it is wrong.
+    $wrong = [ordered]@{ right_program = "macros proves, and shouldn't"; other_reason = 'expected: a reason that no error gives'; wrong_program = 'the goal does not follow' }
+    $said = (& pwsh -NoProfile -File "$PSScriptRoot/ProveVariants.ps1" -Prover $Prover -Name ($wrong.Keys -join ',') -Cases "$PSScriptRoot/native/tests/prove/wrong-cases.sh" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -eq 0 -or !$said.Contains("These aren't as upstream says: $($wrong.Keys -join ', ').")) { throw "Three cases should be found, but:`n$said" }
+    foreach ($it in $wrong.Keys) { if ($said -cnotmatch "$it`: .*$([regex]::Escape($wrong[$it]))") { throw "$it should say `"$($wrong[$it])`", but:`n$said" } }
+    Write-Host "Cases that aren't so are found."
 }
 Write-Host 'Proof tests passed.'
 # The last wrong version left its code, which is no failure of this script.
