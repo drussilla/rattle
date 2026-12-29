@@ -1,0 +1,144 @@
+//! Calls of functions that are written in Rust, which are in a DLL with the name of the crate that declares them.
+//!
+//! A crate's MIR has a constant for each such function, which says what it takes and gives. `rattle shims` writes the
+//! function that the DLL exports for it. C's convention, which that has, puts every value here where ours does. It
+//! only says nothing of the bits above a short result.
+
+use crate::Program;
+use base::ItemId;
+use codegen::Unit;
+use foreign::{Crossing, Role};
+use image::{CODE, Link, Place};
+use layout::Layouts;
+use mir::{Constant, Declaration, Ty};
+use object::Symbol;
+use std::collections::HashMap;
+
+const WORD_REGISTERS: u64 = 8;
+const FLOAT_REGISTERS: u64 = 8;
+/// A larger frame would have to touch its pages.
+const MOST_STACK_WORDS: u64 = 256;
+
+/// By the id of the function that a call names.
+pub type Crossings = HashMap<ItemId, Crossing>;
+
+/// Adds the crate's functions that need foreign code.
+pub fn note(unit: &Unit, found: &mut Crossings) {
+    for it in unit.declarations() {
+        let Declaration::Static(item) = it.item().get() else { continue };
+        let Constant::Aggregate(_, _, fields) = item.initial else { continue };
+        let Some(bytes) = fields.as_bytes() else { continue };
+        if !Crossing::is_in(it.id(), bytes) { continue }
+        let Some(crossing) = Crossing::from_bytes(bytes) else { continue };
+        if matches!(crossing.role(), Role::Import | Role::ShimImport | Role::CallOfPointer) {
+            let name = foreign::adapter_name(crossing.name().as_str());
+            found.insert(object::foreign_id(name.as_str()), crossing);
+        }
+    }
+}
+
+/// How a call goes: the arguments on the stack, and the instruction that makes the result a whole word.
+#[derive(Clone, Copy)]
+struct Plan {
+    stack_words: u64,
+    widening: Option<u32>,
+}
+
+impl<'a> Program<'a> {
+    pub fn define_foreign(&mut self, id: ItemId, by: &str) {
+        let Some(crossing) = self.crossings.get(&id) else {
+            return self.refuse(by, "it calls a function that isn't there");
+        };
+        let name = String::from(crossing.name().as_str());
+        let symbol = match (crossing.role(), crossing.symbol()) {
+            (Role::ShimImport, Some(symbol)) => String::from(symbol.as_str()),
+            _ => return self.refuse(by, &format!("it calls {}, which is in C, and only Rust's functions can be called here", name)),
+        };
+        let plan = match self.plan(crossing) {
+            Ok(plan) => plan,
+            Err(why) => return self.refuse(by, &format!("it calls {}, and {}", name, why)),
+        };
+
+        // Rust's crates, and so their DLLs, have no `:` in their names.
+        let library = name.split(':').next().unwrap_or("");
+        let slot = self.image.import(library, &symbol);
+        let (words, call) = code(&plan);
+        let mut bytes = Vec::with_capacity(4 * words.len());
+        for word in &words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let place = self.image.add(CODE, &bytes, 4);
+        self.set_place(Symbol::Function(id), place);
+        self.image.link(Place { offset: place.offset + 4 * call, ..place }, Link::Slot, slot);
+    }
+
+    fn plan(&self, crossing: &Crossing) -> Result<Plan, String> {
+        let header = crossing.header().get();
+        let mut from = self.items;
+        let Ok(layouts) = Layouts::new(&header.generics, &mut from) else {
+            return Err(String::from("one of its types isn't there"));
+        };
+        let size_of = |ty: Ty| layouts.shape(ty).map(|it| layouts.layout(it).size());
+
+        let (mut words, mut floats) = (0u64, 0u64);
+        let mut index = 0usize;
+        for ty in header.parameters.clone() {
+            match (ty, size_of(ty)) {
+                (Ty::Float(_) | Ty::MaybeNan(_), Some(4 | 8)) => floats += 1,
+                (_, Some(16)) if crossing.is_slice(index) => words += 2,
+                (_, Some(1..=8)) => words += 1,
+                _ => return Err(String::from("a parameter has a type that can't be passed here")),
+            }
+            index += 1;
+        }
+        // Past those, the two conventions differ.
+        if floats > FLOAT_REGISTERS {
+            return Err(String::from("it has more than 8 floats"));
+        }
+        let stack_words = words.saturating_sub(WORD_REGISTERS);
+        if stack_words > MOST_STACK_WORDS {
+            return Err(String::from("it has too many parameters"));
+        }
+
+        let is_signed = matches!(header.result, Ty::Int(it) if it.is_signed());
+        let widening = match (header.result, size_of(header.result)) {
+            (Ty::Float(_) | Ty::MaybeNan(_), Some(4 | 8)) | (_, Some(0 | 8 | 16)) => None,
+            // and w0, w0, 1
+            (Ty::Bool, _) => Some(0x1200_0000),
+            // sxtb, sxth or sxtw x0, w0
+            (_, Some(1)) if is_signed => Some(0x9340_1C00),
+            (_, Some(2)) if is_signed => Some(0x9340_3C00),
+            (_, Some(4)) if is_signed => Some(0x9340_7C00),
+            // uxtb or uxth w0, w0, or mov w0, w0
+            (_, Some(1)) => Some(0x5300_1C00),
+            (_, Some(2)) => Some(0x5300_3C00),
+            (_, Some(4)) => Some(0x2A00_03E0),
+            _ => return Err(String::from("its result has a type that can't be returned here")),
+        };
+        Ok(Plan { stack_words, widening })
+    }
+}
+
+/// The instructions, and which of them starts to load the function's address.
+fn code(plan: &Plan) -> (Vec<u32>, u32) {
+    const LOAD: [u32; 2] = [0x9000_0010, 0xF940_0210]; // adrp x16, slot; ldr x16, [x16, slot]
+    let Some(widening) = plan.widening else {
+        // br x16
+        return (vec![LOAD[0], LOAD[1], 0xD61F_0200], 0);
+    };
+
+    // The arguments on the stack have to be just above the frame that the function sees.
+    let count = plan.stack_words as u32;
+    let frame = (8 * count + 8 + 15) / 16 * 16;
+    let link = (frame - 8) / 8 << 10;
+    let mut words = vec![0xD100_03FF | frame << 10, 0xF900_03FE | link]; // sub sp, sp, frame; str x30, [sp, frame - 8]
+    for index in 0..count {
+        words.push(0xF940_03F0 | (frame / 8 + index) << 10); // ldr x16, [sp, frame + 8 * index]
+        words.push(0xF900_03F0 | index << 10); // str x16, [sp, 8 * index]
+    }
+    let call = words.len() as u32;
+    words.extend_from_slice(&LOAD);
+    // blr x16; the widening; ldr x30, [sp, frame - 8]; add sp, sp, frame; ret
+    words.extend_from_slice(&[0xD63F_0200, widening, 0xF940_03FE | link, 0x9100_03FF | frame << 10, 0xD65F_03C0]);
+    (words, call)
+}

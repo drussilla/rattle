@@ -119,10 +119,7 @@ fn write_executable(arguments: &Arguments<'_>, bodies: &[Bodies]) -> Result<(), 
     if let Some(name) = Bodies::undefined(bodies, main) {
         return Err(format!("error: {}", messages::undefined(name.as_str())));
     }
-    if foreign.is_empty() {
-        return Err(format!("error: {message}"));
-    }
-    Err(format!("error: {message}\nnote: this command can't link foreign code"))
+    Err(format!("error: {message}"))
 }
 
 fn write(path: &str, bytes: &[u8]) -> Result<(), String> {

@@ -8,8 +8,8 @@ theorem stays as it is.
 
 The compiler itself also runs here. It [builds itself on Windows ARM64](Bootstrap.md#the-compiler-builds-itself),
 with a standard library that calls Windows directly and a back end written in
-Rattle, but it checks no proofs. The [bootstrap report](Bootstrap.md) has the
-details, and what is left.
+Rattle. That checks no proofs, but [a separate program does](#check-proofs). The
+[bootstrap report](Bootstrap.md) has the details, and what is left.
 
 ### The `rattle` command
 
@@ -37,6 +37,31 @@ rattle build --unproved --crate-name hello --output hello.exe hello=main.rt,core
   `-O3`, `--baseline`, `--incremental` and `--watch` are errors.
 - `rattle.exe --help` lists the rest. [Design-Command.md](native/Design-Command.md)
   explains how the command is made from upstream's source.
+
+### Check proofs
+
+`rattle-prove.exe` checks a crate's contracts and proofs, with upstream's logic, prover
+and library. They are about the program for x86-64 Linux, as upstream's are, and say
+nothing of an `.exe`: neither the library's Windows files nor the ARM64 back end have a
+theorem. AnTT is a Rust program, so this one needs cargo to build. `rattle.exe` doesn't.
+
+```powershell
+./BuildProver.ps1 -Command build/command/rattle.exe
+./TestProve.ps1 -Prover build/prove/rattle-prove.exe
+./Prove.ps1 native/tests/prove/sift -Prover build/prove/rattle-prove.exe
+```
+
+`Prove.ps1` takes a folder with `src`, `specs` and `proofs`, laid out as
+[sift](native/tests/prove/sift) is.
+
+- It relies on the contracts of the crates below, and says so. `-Whole` proves those too, and
+  gives a program its verdict. That hasn't been run here yet:
+  upstream reserves about 8 GB for `core` and for `std`.
+- `-Trial` only says what is unproved, and `-Only find` only of `find`.
+- The first run checks the logic and the library's contracts, which took 5 minutes with 8 threads.
+  `core`'s contracts committed up to 6 GB. Results are kept in `build/prove-results`, and used
+  again only for the same prover and the same sources.
+- [Design-Proofs.md](native/Design-Proofs.md) explains how it is made, and what it doesn't cover.
 
 ### Compile with a front end and backend written in Rattle
 

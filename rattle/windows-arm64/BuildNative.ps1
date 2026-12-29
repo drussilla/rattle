@@ -32,6 +32,7 @@ $rattle = (Resolve-Path "$win/..").Path
 . "$win/native/Backend.ps1"
 . "$win/native/First.ps1"
 . "$win/native/command/Command.ps1"
+. "$win/native/prove/Prover.ps1"
 if ($ForLinux -and !$MirOnly) { throw '-ForLinux needs -MirOnly.' }
 if ($Command -and $MirOnly) { throw 'A command writes no MIR here.' }
 if (!$Command -and !$Compiler) { throw 'Give -Compiler or -Command.' }
@@ -75,15 +76,19 @@ if ($Crate -match '^(compiler|windows)/') {
     $stand = New-WindowsCodegen "$win/build/native/codegen"
     Copy-ForNative "$stand/lib.rt" "$stand/lib.rt"
     $roots[$codegen] = Get-ShortPath "$stand/lib.rt"
-    $changed = New-WindowsCompiler "$win/build/native/compiler"
-    foreach ($label in $changed.Keys) { $roots[$label] = Get-ShortPath $changed[$label] }
+    # What checks proofs is about Linux, so its driver is upstream's.
+    $proves = $Crate -contains 'compiler/proving/prover'
+    if (!$proves) {
+        $changed = New-WindowsCompiler "$win/build/native/compiler"
+        foreach ($label in $changed.Keys) { $roots[$label] = Get-ShortPath $changed[$label] }
+    }
     if ($Crate -like 'windows/*') {
         $copy = New-WindowsBackend "$win/build/native/backend"
         foreach ($label in $copy.Roots.Keys) { $roots[$label] = Get-ShortPath $copy.Roots[$label] }
         foreach ($label in $copy.Dependencies.Keys) { $replaced[$label] = $copy.Dependencies[$label] }
     }
     if ($Crate -contains 'compiler/cli') {
-        $copy = New-WindowsCommand "$win/build/native/command" $stand
+        $copy = if ($proves) { New-WindowsProver "$win/build/native/prover" $stand } else { New-WindowsCommand "$win/build/native/command" $stand }
         foreach ($label in $copy.Roots.Keys) { $roots[$label] = Get-ShortPath $copy.Roots[$label] }
         $replaced[$codegen] = @($replaced[$codegen]) + 'compiler/backend/link' + 'compiler/backend/runtime'
         $Source = $copy.Main

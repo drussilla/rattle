@@ -3,6 +3,7 @@
 #![targets("x86_64-linux")]
 
 mod data;
+mod foreign_calls;
 mod runtime;
 mod slots;
 mod system_calls;
@@ -35,7 +36,9 @@ pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConf
     let mut items = ItemMap::new(limits);
     let mut shelf = Shelf::new();
     let mut calls = SystemCalls::new();
+    let mut crossings = HashMap::new();
     for unit in units {
+        foreign_calls::note(unit, &mut crossings);
         for it in unit.declarations() {
             items.insert(it.id(), &it.item().get());
             shelf.declare(it.id(), Declared { name: it.name(), declaration: it.item() });
@@ -69,6 +72,7 @@ pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConf
         items: &items,
         library: &library,
         calls,
+        crossings,
         main,
         backend: Backend::new(),
         image: Image::new(),
@@ -87,6 +91,7 @@ struct Program<'a> {
     items: &'a ItemMap,
     library: &'a Library<'a, 'a>,
     calls: SystemCalls,
+    crossings: foreign_calls::Crossings,
     main: ItemId,
     backend: Backend,
     image: Image,
@@ -178,7 +183,7 @@ impl<'a> Program<'a> {
         let Some(found) = self.library.function(id) else {
             // It may be an instance that was refused.
             if !self.problems.is_empty() { return }
-            return self.refuse(by, "it calls a function that isn't there");
+            return self.define_foreign(id, by);
         };
         let Some(body) = found.body else {
             return self.refuse(by, &format!("it calls {}, which has no code", found.name.as_str()));

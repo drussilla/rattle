@@ -50,7 +50,7 @@ function New-WindowsBackend([string]$Destination) {
         # Only what their code uses, without what is for proofs or for x86-64.
         Dependencies = @{
             'windows/program' = @('windows/flat',"${codegen}/quick/ir:flat_ir",'windows/image','windows/tables','windows/x64_backend',
-                "${passes}/quick-specialize:specializer",$codegen,'compiler/backend/abi/layout','compiler/backend/object',
+                "${passes}/quick-specialize:specializer",$codegen,'compiler/backend/abi/ffi/foreign','compiler/backend/abi/layout','compiler/backend/object',
                 'compiler/base','compiler/limits','compiler/mir','library/std')
             'windows/flat' = @("${codegen}/quick/ir:flat_ir","${passes}/quick-specialize:specializer",'windows/tables',
                 'windows/x64_backend','windows/mid','compiler/backend/abi/layout','compiler/backend/fallback','compiler/backend/object',

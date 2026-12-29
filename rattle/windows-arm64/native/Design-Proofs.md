@@ -1,0 +1,117 @@
+# Checking proofs on Windows ARM64
+
+Status: built on 2026-12-28, but for `core` and `std`, which [weren't proved here](#what-was-checked). Linux stays as it is.
+
+## Intent
+
+[`rattle.exe`](Design-Command.md) compiles on Windows, but refuses every step that
+checks proofs. Someone who writes Rattle on Windows should be able to check a crate's
+contracts and proofs there too, with the same answer as on Linux.
+
+## What a proof says here
+
+Upstream's logic states a contract for `x86_64-linux`: its verdict fixes that target,
+its system calls are Linux's, and its theorem about machine code is about x86-64. So a
+proof that is checked on Windows is **the same proof about the same Linux program**. It says
+nothing of an `.exe` that `rattle.exe` makes:
+
+- The Windows files of `os` and `std` have no contracts.
+- No theorem covers the ARM64 back end.
+
+For a crate that only computes, both builds come from the same source. The proof is then
+good evidence for the `.exe` too, but not a guarantee, and the tools don't call it one.
+
+## Goals
+
+- **`rattle-prove.exe`**, with upstream's `logic`, `contracts`, `theorem`, `typing` and
+  `verdict --mir`, and the steps that those read from. AnTT runs inside it, as on Linux.
+- **`Prove.ps1`** checks a crate with its `specs` and `proofs`, and first what is below it.
+- It accepts what upstream's accepts, and refuses a wrong proof, a hole and a false contract.
+
+## Not goals
+
+- A verdict on an `.exe`. `verdict` without `--mir` is an error that says so.
+- A model of Windows, or contracts for the Windows files of the library.
+- `extern "C"`, and foreign functions in general. Only `extern "Rust"` imports work.
+- AnTT without Rust. AnTT is a Rust program on Linux too.
+
+## What would make it a failure
+
+- **A wrong proof that is accepted,** or a message that claims more than was checked.
+- A change to what Linux builds. Outside `windows-arm64`, only AnTT's code for Windows may change.
+- `SelfBuild.ps1` or `rattle.exe` needing Rust.
+
+## Approaches
+
+| | Approach | Trade-off |
+|---|---|---|
+| **A** | **Check upstream's proofs, about Linux** | **No new trust in the logic. Says nothing certain of an `.exe`** |
+| B | A, and a verdict for an `.exe` whose MIR makes no system call | Covers few programs, since printing is a system call. The back end is trusted |
+| C | A model of Windows, contracts for its library, and a theorem for ARM64 | The only one that verifies an `.exe`. Upstream's counterparts are most of its repository |
+
+A comes first in each of them, so it is what this builds.
+
+**One program or two**
+
+| | Approach | Trade-off |
+|---|---|---|
+| 1 | Proof steps in `rattle.exe`, with a choice of target | One program. It then needs AnTT, and so Rust, and the files of two targets can be mixed up |
+| **2** | **`rattle-prove.exe` beside it** | **Two programs. `rattle.exe` stays free of Rust, and each refuses the other's files** |
+
+## How it is made
+
+```
+antt, compiler/antt-facade ── cargo ── antt.dll
+compiler/proving, cli, driver ── rattle.exe ── rattle-prove.exe, which imports antt.dll
+```
+
+- **The boundary** is upstream's: `rattle shims` writes a Rust function for each import of
+  `compiler/antt`. On Linux, those are linked into an image. Here they are the exports of a
+  DLL with the crate's name.
+- **The back end** learns such an import. The crate's MIR has a constant for each one
+  (`foreign::Crossing`), with its symbol and its signature. A call goes through the import table,
+  as one of Windows's own does, since the two conventions agree for words. What differs is that
+  C leaves the rest of a register undefined after a short result, so that is cleared. Any other
+  signature is refused by name.
+- **The driver** is upstream's, unedited, so it takes `x86_64-linux` as its target, with
+  upstream's library and its proofs.
+- **The logic's hashes,** which the prover has built in, are computed as in `bootstrap/steps.sh`.
+- **AnTT's limits.** Its port to Windows counts on 1 GiB of address space, which leaves a session too
+  little room for the logic, and one thread. `antt.exe` keeps that, since Stage 0 runs many of them at once. The
+  DLL's copy of the facade asks for the size that AnTT has on Linux, and says itself how many threads have room, by the
+  memory that Windows has left.
+- **Folders that stay.** AnTT refuses a check if a folder that it reads was replaced meanwhile. On Linux it
+  compares inodes, and its port had no answer, so it always refused. Now it holds the folder open in a way that keeps
+  Windows from renaming or deleting it. This is in `antt/crates/antt-elab/src/session/below.rs`, and Linux compiles what it did.
+- **Threads that Rust didn't start.** mimalloc 3, which antt allocates with, gives a thread its heap at its first allocation on
+  Windows, and its `mi_realloc` reads that heap without a check. A thread of Rattle's that first grew a block made by another
+  one crashed there. [allocator.rs](prove/allocator.rs) decides that case itself, and has a test that crashed before.
+- **Long command lines.** Windows allows 32 KiB, and `core` has more files than fit. So `@FILE` stands for the words in a file.
+- **Stale files.** Upstream warns that AnTT trusts its caches. So `Prove.ps1` keys each folder of
+  results by a hash of all that went into it, and never reuses part of one.
+
+## What was checked
+
+On a machine with 16 GB that other programs shared, on 2026-12-28:
+
+- The logic, and the contracts of all seven crates of the library, are accepted.
+- `global`, `access`, `os`, `heap` and `alloc` are proved, each if the contracts below it hold. So is
+  [sift](tests/prove/sift), a crate for the tests.
+- [TestProve.ps1](../TestProve.ps1) changes sift in seven ways, and each is refused in the step and for the reason
+  that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom and a type error.
+
+**Not checked here:**
+
+- The theorems of `core` and `std`. `core`'s needed more than 8 GB of commit with two threads and more
+  than 7 GB with one, and was stopped, not refused. Nothing tried `std`'s, which upstream gives as much.
+- So `-Whole` hasn't run, and no program has had a verdict.
+- The compiler's own proofs.
+
+## Order of work
+
+1. `antt.dll`, and a back end that calls it. A small program with its own DLL tests each kind
+   of argument and result.
+2. `rattle-prove.exe`, and its `logic` step.
+3. The library's contracts and theorems, as far as this machine's memory allows.
+4. `Prove.ps1`, with a crate of its own, and wrong versions of it that have to fail.
+5. All other checks, the documents, and a diff that shows no change to what Linux builds.

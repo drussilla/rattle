@@ -82,7 +82,8 @@ since the first one, and then says what to delete.
   [TestShims.ps1](stage0/TestShims.ps1) compares what stands in for the
   library with Rust's.
 - `rattle-build` checks types and borrows. It doesn't check contracts or
-  proofs, so this says nothing about the compiler's correctness.
+  proofs, so this says nothing about the compiler's correctness. [Another
+  program](README.md#check-proofs) checks proofs, which are about x86-64 Linux.
 
 Two steps of generation 1 need more memory in one process than a machine
 with 16 GB has. [AdvanceInParts.ps1](stage0/AdvanceInParts.ps1) and
@@ -1104,8 +1105,9 @@ It cannot diagnose a failure before name resolution.
 
 ## Next milestones
 
-1. **Check the proofs.** The full compiler links a Rust AnTT image through
-   the upstream Linux build. That integration needs a Windows equivalent.
+1. **Prove something of an `.exe`.** Proofs can be [checked here](README.md#check-proofs), but
+   they are about x86-64 Linux. The library's Windows files have no contracts, and
+   no theorem covers the ARM64 back end. The compiler's own proofs weren't checked here.
 2. **Complete the library.** Programs that use sockets, signals, pipes or the
    owners of files don't build.
 3. **Compile what is still refused.** The back end declines some rare operations

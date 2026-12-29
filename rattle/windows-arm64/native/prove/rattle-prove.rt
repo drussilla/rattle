@@ -1,0 +1,75 @@
+//! The `rattle-prove` command for Windows on ARM64: those of upstream's steps that check contracts and proofs.
+//!
+//! They are upstream's own, with its driver and its AnTT, so what they check is a crate for x86-64 Linux. `antt.dll`
+//! has AnTT, and Windows finds it in this program's folder.
+
+#![targets("x86_64-linux")]
+
+mod assembly;
+mod axioms;
+mod bodies;
+mod ids;
+mod inputs;
+mod proofs;
+mod proved;
+mod sources;
+mod testing;
+
+use cli::arguments::{Arguments, Step, USAGE};
+use cli::words::{use_slashes, with_files};
+use cli::{disk, steps};
+use pool::{Pool, Started};
+use std::io::Write;
+use std::process::ExitCode;
+
+/// The main thread has far more stack than a worker needs, and takes a share of their work.
+fn main() -> ExitCode {
+    cli::finish(run())
+}
+
+fn run() -> Result<(), String> {
+    let Ok(words) = std::env::try_args() else {
+        return Err(String::from("error: can't read the arguments as UTF-8"));
+    };
+    let mut words = with_files(words.skip(1).collect())?;
+    // A later word may be an option's value.
+    if words.iter().take(2).any(|word| word.as_str() == "--help") {
+        let outcome = std::io::stdout().write_all(format!("{USAGE}\n").as_bytes());
+        return outcome.map_err(|error| format!("error: can't print the usage: {error}"));
+    }
+
+    use_slashes(&mut words);
+    let arguments = Arguments::parse(&words)?;
+    refuse(&arguments)?;
+    disk::remove_old_output(arguments.output)?;
+
+    // The steps run side by side, so they don't assume that they have the machine.
+    let started = Started::new();
+    let pool = Pool::noting(arguments.threads.unwrap_or(1), &started);
+    match arguments.step {
+        Step::Interface => steps::interface(&arguments, &pool),
+        Step::CodegenInterface => steps::codegen_interface(&arguments, &pool),
+        Step::Logic => proofs::logic(&arguments),
+        Step::Contracts => proofs::contracts(&arguments, &pool),
+        Step::Theorem => proofs::theorem(&arguments, &pool),
+        Step::Typing => proofs::typing(&arguments),
+        Step::Verdict => proofs::verdict(&arguments, &pool),
+        _ => Err(String::from("error: `rattle-prove` only checks proofs, and `rattle` has the other steps")),
+    }
+}
+
+/// What upstream's steps take and these can't use.
+fn refuse(arguments: &Arguments<'_>) -> Result<(), String> {
+    if !arguments.if_io_tests.is_empty() {
+        return Err(String::from("error: `--if-io-tests` is for a harness, and `rattle-prove` has none"));
+    }
+    if !arguments.bodies.is_empty() {
+        return Err(String::from("error: `--bodies` guides an optimizer, and `rattle-prove` has none"));
+    }
+    if matches!(arguments.step, Step::Verdict) && !arguments.writes_mir {
+        return Err(String::from(
+            "error: here a verdict needs `--mir`; it is about the program for x86-64 Linux, and no theorem covers an executable for Windows",
+        ));
+    }
+    Ok(())
+}

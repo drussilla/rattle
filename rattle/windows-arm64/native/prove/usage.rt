@@ -1,0 +1,64 @@
+//! What this command can do, in the words of upstream's usage.
+
+pub const USAGE: &str = "\
+usage: rattle-prove STEP --crate-name NAME --output FILE [OPTION]... INPUT...
+
+A word @FILE stands for the lines of that file, each a word, as Windows allows no long command line.
+
+These steps check what upstream's do, about the program for x86-64 Linux. They say nothing of an
+executable for Windows. Windows's library has no contracts, so give these upstream's.
+
+steps:
+  interface ROOT          write what other crates are checked against
+  codegen-interface ROOT  write the layouts that other crates' code needs
+  logic                   check the logic into a folder, for the steps below
+  contracts ROOT          check the crate's specs/, and write what other crates' proofs rely on
+  theorem ROOT            check the crate's proofs/ and any --spec, and write its theorem
+  typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
+                          proved without this, though a verdict does it if it is missing
+  verdict --mir THEOREM...
+                          link the theorems, with dependencies first, and write their MIR
+
+options:
+  --tests                   keep the crate's tests, for the harness to call, and read ForTests.antt
+  --library-crates NAME,... the crates that are the standard library's, and so can declare
+                            intrinsics, system calls and lang items; a step needs the
+                            contracts of each that is below it, even indirectly
+  --feature CRATE/NAME      make `cfg(feature = \"NAME\")` hold in that crate's `.rs` files
+  --no-debug-assertions CRATE
+                            make `cfg(debug_assertions)` fail in that crate's `.rs` files, and
+                            skip their `debug_assert!`s
+  --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
+                            end later, and nothing else changes
+  --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
+  --interface FILE          the interface of a dependency
+  --codegen-interface FILE  the codegen interface of a dependency
+  --codegen-output FILE     where the interface step also writes the codegen interface
+  --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
+                            each step that reads those proofs needs it too, and a verdict lists it
+  --logic NAME=FOLDER       a library of the logic, after those that it imports
+  --logic-hashes FILE       the list of those libraries with their hashes
+  --untracked               don't record what a proof is made from, as the build keeps it current;
+                            otherwise each step that reads it needs its crate's --feature,
+                            --no-debug-assertions, --edition and --env too
+  --sliced                  let a verdict take only what it reaches; the crates below need it too.
+                            The typing step then writes only that it passed
+  --checked-logic FOLDER    the output of the logic step
+  --contracts FILE          the contracts of a crate below; given its own, a theorem reuses them
+  --antt NAME=FILE          a file of specs/ or proofs/, like Lib.antt=specs/Lib.antt;
+                            proofs/Impls.antt goes with the specs, as ../proofs/Impls.antt
+  --spec NAME=FILE          a file of specs/, for a theorem that isn't given its own contracts
+  --only PREFIX             prove only the functions so named, and those that they use
+  --trial                   report what is unproved, and write no theorem; the full step can still
+                            fail after it, as on an asm fn's bytes
+  --no-callees              with --trial and --only, leave the functions that those use unproved
+  --records FILE            the .contracts.records of each crate below, even indirectly, which make a
+                            trial over its cache faster
+  --unproved-module MODULE  prove only as much of it as the other modules use
+  --threads COUNT           how many threads to use (default: 1)
+  --processor NAME          for a theorem or a verdict, x86-64-v3 (default) or
+                            x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI too; it is the
+                            processor of the program for Linux
+
+A step takes upstream's limits too, which `rattle --help` lists. --max-type-depth has to be the same
+in every step for one program, and the others in every step for one crate.";

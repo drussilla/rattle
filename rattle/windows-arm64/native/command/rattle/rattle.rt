@@ -12,6 +12,7 @@ mod library;
 mod testing;
 
 use cli::arguments::{Arguments, Level, Step, USAGE};
+use cli::words::use_slashes;
 use cli::{disk, steps};
 use pool::{Pool, Started};
 use std::io::Write;
@@ -70,19 +71,6 @@ fn run() -> Result<(), String> {
         Step::Interpret => interpret::run(&arguments),
         Step::TestList => testing::list(&arguments, &pool),
         _ => Err(whole_programs_only("this step")),
-    }
-}
-
-/// The driver finds a crate's other files by the slashes in the path of its root. Windows takes either kind, but for
-/// a path that starts with `\\?\`. Only the value of a variable is no path.
-fn use_slashes(words: &mut [String]) {
-    let mut is_value = false;
-    for word in words {
-        let is_kept = is_value || word.contains("\\\\?\\");
-        is_value = !is_value && word.as_str() == "--env";
-        if !is_kept && word.contains("\\") {
-            *word = word.replace("\\", "/");
-        }
     }
 }
 
