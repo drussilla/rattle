@@ -23,6 +23,7 @@ function New-WindowsProver([string]$Destination, [string]$Codegen) {
     Add-Sources $files "$PSScriptRoot/../command/codegen" 'codegen'
     $files['cli/usage.rt'] = [IO.File]::ReadAllText("$PSScriptRoot/usage.rt").ReplaceLineEndings("`n")
     $files['rattle/rattle-prove.rt'] = [IO.File]::ReadAllText("$PSScriptRoot/rattle-prove.rt").ReplaceLineEndings("`n")
+    $files['rattle/outcome.rt'] = [IO.File]::ReadAllText("$PSScriptRoot/outcome.rt").ReplaceLineEndings("`n")
     $files['hash/lib.rt'] = Get-HashSource 'rattle-prove'
     # Its edits are in both scripts.
     $files['scripts.txt'] = Get-TextHash ([IO.File]::ReadAllText("$PSScriptRoot/../command/Command.ps1"))
@@ -35,7 +36,7 @@ function New-WindowsProver([string]$Destination, [string]$Codegen) {
     @{ Roots = Get-CommandRoots $Destination; Main = "$Destination/rattle/rattle-prove.rt" }
 }
 
-# A verdict only writes MIR.
+# A verdict writes no executable.
 function Edit-Proofs([string]$File) {
     Remove-Functions $File 'conditional_verdict','note_space'
     Edit-Text $File @'
@@ -51,7 +52,13 @@ function Edit-Proofs([string]$File) {
     } else {
         crate::proved::write_executable(arguments, &verdict, ids, config, pool)
     };
-'@ "    let written = crate::proved::write_mir(arguments, verdict, ids);`n"
+'@ @'
+    let written = if arguments.writes_mir {
+        crate::proved::write_mir(arguments, verdict, ids)
+    } else {
+        crate::outcome::write(arguments, &verdict, ids)
+    };
+'@
     Edit-Text $File 'use limits::{CompilationConfig, DEFAULT_STACK_BYTES, DEFAULT_TABLE_SPACE_BYTES};' 'use limits::CompilationConfig;'
     Edit-Text $File "use runtime::RuntimeConfig;`n" ''
 }

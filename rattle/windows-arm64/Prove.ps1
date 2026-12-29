@@ -36,14 +36,21 @@ $results = [IO.Directory]::CreateDirectory("$win/build/prove-results").FullName.
 
 # antt trusts what a folder has already. So a folder's name has a hash of all that goes into its files, and
 # it is only used again if its step passed. Output is the name of the step's file there, and FOLDER in Words is that folder.
-function Invoke-ProofStep([string]$Name, [string]$Step, [string]$Output, [string[]]$Words, [string[]]$Files, [string]$Copy) {
+# Scripts that run at once wait for each other only if they need the same step. Place is the crate's folder in the results.
+function Invoke-ProofStep([string]$Name, [string]$Place, [string]$Step, [string]$Output, [string[]]$Words, [string[]]$Files, [string]$Copy) {
     $contents = foreach ($file in $Files) { "$file $((Get-FileHash -LiteralPath $file).Hash)" }
     $key = (Get-TextHash ((@($program, $Step) + $Words + $contents) -join "`n")).Substring(0, 16).ToLowerInvariant()
-    $folder = "$results/$Name/$Step-$key"
+    $folder = "$results/$Place/$Step-$key"
+    if (Test-Path -LiteralPath "$folder/passed") { return "$folder/$Output" }
+    Invoke-Alone "$results/$Place/$Step" { Invoke-MissingStep }
+}
+
+# It has the variables of the function above. Another script may have done the step by now.
+function Invoke-MissingStep {
     if (Test-Path -LiteralPath "$folder/passed") { return "$folder/$Output" }
     # Those are results of other sources, or of a step that failed.
-    if (Test-Path -LiteralPath "$results/$Name") {
-        Get-ChildItem -LiteralPath "$results/$Name" -Directory -Filter "$Step-*" | Remove-Item -Recurse -Force
+    if (Test-Path -LiteralPath "$results/$Place") {
+        Get-ChildItem -LiteralPath "$results/$Place" -Directory -Filter "$Step-*" | Remove-Item -Recurse -Force
     }
     [void][IO.Directory]::CreateDirectory($folder)
     if ($Copy) { Copy-Item -LiteralPath $Copy -Destination "$folder/$Output" -Recurse }
@@ -74,62 +81,69 @@ function Get-LibraryBelow($Of) {
     @($crates.Keys | Where-Object { $found.Contains($_) })
 }
 
-Invoke-Alone $results {
-    $logic = Get-Logic "$results/logic-files"
-    $words = Get-LogicWords $logic
-    $checked = Invoke-ProofStep 'logic' 'logic' 'checked' $words @($logic.Hashes)
-    $common = @('--checked-logic', $checked) + $words
+$logic = Invoke-Alone $results { Get-Logic "$results/logic-files" }
+$words = Get-LogicWords $logic
+$checked = Invoke-ProofStep 'logic' 'logic' 'logic' 'checked' $words @($logic.Hashes)
+$common = @('--checked-logic', $checked) + $words
 
-    $made = @{}
-    foreach ($it in $crates.Values) {
-        $isOwn = $it.Name -ceq $own.Name
-        $itself = @('--library-crates', $it.Name | Where-Object { $it.IsLibrary })
-        $all = @(Get-LibraryBelow $it)
-        $library = @($all | Where-Object { $crates[$_].IsLibrary })
-        $interfaces = @(foreach ($name in $it.Needs) { '--interface'; $made[$name].Interface; '--codegen-interface'; $made[$name].Layouts })
-        $output = Invoke-ProofStep $it.Name 'interface' "$($it.Name).rti" ($itself + @('--codegen-output', "FOLDER/$($it.Name).rtc") + $interfaces + $it.Root) $it.Sources
-        $result = @{ Interface = $output; Layouts = "$(Split-Path $output)/$($it.Name).rtc".Replace('\','/'); Contracts = $null; Theorem = $null }
-        $made[$it.Name] = $result
+$made = @{}
+foreach ($it in $crates.Values) {
+    $isOwn = $it.Name -ceq $own.Name
+    $itself = @('--library-crates', $it.Name | Where-Object { $it.IsLibrary })
+    $all = @(Get-LibraryBelow $it)
+    $library = @($all | Where-Object { $crates[$_].IsLibrary })
+    $interfaces = @(foreach ($name in $it.Needs) { '--interface'; $made[$name].Interface; '--codegen-interface'; $made[$name].Layouts })
+    $output = Invoke-ProofStep $it.Name $it.Place 'interface' "$($it.Name).rti" ($itself + @('--codegen-output', "FOLDER/$($it.Name).rtc") + $interfaces + $it.Root) $it.Sources
+    $result = @{ Interface = $output; Layouts = "$(Split-Path $output)/$($it.Name).rtc".Replace('\','/'); Contracts = $null; Theorem = $null }
+    $made[$it.Name] = $result
 
-        $depth = @(if ($it.Depth) { '--max-type-depth', $it.Depth })
-        $axioms = @(Add-Option '--axiom' $it.Axioms)
-        # No crate passes on the library's contracts.
-        $direct = @($library + $it.Needs | Select-Object -Unique)
-        $contracts = @(Add-Option '--contracts' @($direct | ForEach-Object { $made[$_].Contracts }))
-        $specs = @($it.Specs | ForEach-Object { ($_ -split '=', 2)[1] })
-        $proofs = @($it.Proofs | ForEach-Object { ($_ -split '=', 2)[1] })
-        $known = @($library) + @($it.Name | Where-Object { $it.IsLibrary })
-        $options = $common + $depth + $axioms + $interfaces
-        if (!$it.IsProgram) {
-            $result.Contracts = Invoke-ProofStep $it.Name 'contracts' "$($it.Name).contracts" (@(if ($known) { '--library-crates', ($known -join ',') }) +
-                $options + $contracts + @(Add-Option '--antt' $it.Specs) + '--untracked' + $it.Root) ($it.Sources + $specs)
-        }
-        if (!$isOwn -and !$Whole) { continue }
-
-        # A program has no contracts step, so its theorem checks its specs too.
-        $mine = if ($it.IsProgram) { @(Add-Option '--spec' $it.Specs) } else { '--contracts', $result.Contracts }
-        $asked = @(if ($Trial) { '--trial'; if ($Only) { '--only', $Only } })
-        $result.Theorem = Invoke-ProofStep $it.Name 'theorem' "$($it.Name).theorem" ($itself + $options + $contracts + $mine + $asked +
-            @(Add-Option '--unproved-module' $it.Unproved) + @(Add-Option '--antt' $it.Proofs) + '--untracked' + $it.Root) ($it.Sources + $specs + $proofs)
-        if ($Trial -or $it.IsProgram) { continue }
-        $result.Theorem = Invoke-ProofStep $it.Name 'typing' "$($it.Name).typing" ($itself + $common + $axioms +
-            @(Add-Option '--contracts' @($all | ForEach-Object { $made[$_].Contracts })) + $result.Theorem) @()
+    $depth = @(if ($it.Depth) { '--max-type-depth', $it.Depth })
+    # Those without a dot are of foreign code, which only a verdict assumes.
+    $axioms = @(Add-Option '--axiom' @($it.Axioms | Where-Object { $_ -and $_.Contains('.') }))
+    $processor = @(Add-Option '--processor' @($it.Processor | Where-Object { $_ }))
+    # No crate passes on the library's contracts.
+    $direct = @($library + $it.Needs | Select-Object -Unique)
+    $contracts = @(Add-Option '--contracts' @($direct | ForEach-Object { $made[$_].Contracts }))
+    $specs = @($it.Specs | ForEach-Object { ($_ -split '=', 2)[1] })
+    $proofs = @($it.Proofs | ForEach-Object { ($_ -split '=', 2)[1] })
+    $known = @($library) + @($it.Name | Where-Object { $it.IsLibrary })
+    $options = $common + $depth + $axioms + $interfaces
+    if (!$it.IsProgram) {
+        $result.Contracts = Invoke-ProofStep $it.Name $it.Place 'contracts' "$($it.Name).contracts" (@(if ($known) { '--library-crates', ($known -join ',') }) +
+            $options + $contracts + @(Add-Option '--antt' $it.Specs) + '--untracked' + $it.Root) ($it.Sources + $specs)
     }
+    if (!$isOwn -and !$Whole) { continue }
 
-    if ($Whole -and $own.IsProgram) {
-        $linux = Get-Logic "$results/logic-files" -ForVerdict
-        $words = Get-LogicWords $linux
-        $host_ = Invoke-ProofStep 'linux' 'logic' 'checked' $words @($linux.Hashes) $checked
-        $null = Invoke-ProofStep $own.Name 'verdict' "$($own.Name).mir" (@('--checked-logic', $host_) + $words + @(Add-Option '--axiom' $own.Axioms) + '--mir' +
-            @($crates.Keys | ForEach-Object { $made[$_].Theorem })) @()
-    }
+    # A program has no contracts step, so its theorem checks its specs too.
+    $mine = if ($it.IsProgram) { @(Add-Option '--spec' $it.Specs) } else { '--contracts', $result.Contracts }
+    $asked = @(if ($Trial) { '--trial'; if ($Only) { '--only', $Only } })
+    $result.Theorem = Invoke-ProofStep $it.Name $it.Place 'theorem' "$($it.Name).theorem" ($itself + $options + $contracts + $mine + $asked + $processor +
+        @(Add-Option '--unproved-module' $it.Unproved) + @(Add-Option '--antt' $it.Proofs) + '--untracked' + $it.Root) ($it.Sources + $specs + $proofs)
+    if ($Trial -or $it.IsProgram) { continue }
+    $result.Theorem = Invoke-ProofStep $it.Name $it.Place 'typing' "$($it.Name).typing" ($itself + $common + $axioms +
+        @(Add-Option '--contracts' @($all | ForEach-Object { $made[$_].Contracts })) + $result.Theorem) @()
+}
+
+$foreign = @($own.Axioms | Where-Object { !$_.Contains('.') })
+if ($Whole -and $own.IsProgram -and !$foreign) {
+    $linux = Invoke-Alone $results { Get-Logic "$results/logic-files" -ForVerdict }
+    $words = Get-LogicWords $linux
+    $host_ = Invoke-ProofStep 'linux' 'linux' 'logic' 'checked' $words @($linux.Hashes) $checked
+    $null = Invoke-ProofStep $own.Name $own.Place 'verdict' "$($own.Name).verdict" (@('--checked-logic', $host_) + $words + @(Add-Option '--axiom' $own.Axioms) +
+        @(Add-Option '--processor' @($own.Processor | Where-Object { $_ })) +
+        @($crates.Keys | ForEach-Object { $made[$_].Theorem })) @()
 }
 
 $below = @($crates.Keys | Select-Object -SkipLast 1)
 if ($Trial) { Write-Host "$($own.Name): nothing is open, but this was only a trial." }
 elseif (!$below) { Write-Host "$($own.Name) is proved for x86-64 Linux. It needs no other crate." }
 elseif (!$Whole) { Write-Host "$($own.Name) is proved for x86-64 Linux, if the contracts of $($below -join ', ') hold. They weren't proved here." }
-elseif ($own.IsProgram) { Write-Host "$($own.Name) has a verdict: the program for x86-64 Linux keeps its contract." }
+elseif ($foreign) { Write-Host "$($own.Name) and all below it are proved for x86-64 Linux. It gets no verdict here, since that needs the foreign code that it calls, built for Linux: $($foreign -join ', ')." }
+elseif ($own.IsProgram) {
+    $where = $own.Processor ? "x86-64 Linux, on $($own.Processor)," : 'x86-64 Linux'
+    $if = $own.Axioms ? ", if these axioms hold: $($own.Axioms -join ', ')" : ''
+    Write-Host "$($own.Name) has a verdict: the program for $where keeps its contract$if."
+}
 else { Write-Host "$($own.Name) and all below it are proved for x86-64 Linux." }
 $left = @($crates.Values | Where-Object { $_.Unproved -and ($Whole -or $_.Name -ceq $own.Name) })
 if (!$Trial) { foreach ($it in $left) { Write-Host "Upstream leaves these modules of $($it.Name) unproved, but for what others use: $($it.Unproved -join ', ')." } }

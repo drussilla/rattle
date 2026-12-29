@@ -10,6 +10,7 @@ mod axioms;
 mod bodies;
 mod ids;
 mod inputs;
+mod outcome;
 mod proofs;
 mod proved;
 mod sources;
@@ -65,11 +66,6 @@ fn refuse(arguments: &Arguments<'_>) -> Result<(), String> {
     }
     if !arguments.bodies.is_empty() {
         return Err(String::from("error: `--bodies` guides an optimizer, and `rattle-prove` has none"));
-    }
-    if matches!(arguments.step, Step::Verdict) && !arguments.writes_mir {
-        return Err(String::from(
-            "error: here a verdict needs `--mir`; it is about the program for x86-64 Linux, and no theorem covers an executable for Windows",
-        ));
     }
     Ok(())
 }

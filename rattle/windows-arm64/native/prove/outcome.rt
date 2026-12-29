@@ -1,0 +1,30 @@
+//! What a verdict writes here when it isn't asked for MIR: a sentence, since this command makes no program.
+
+use crate::ids::Ids;
+use cli::arguments::Arguments;
+use cli::disk;
+use object::Code;
+use prover::Verdict;
+
+/// It refuses what upstream's step refuses before it writes a program.
+pub fn write(arguments: &Arguments<'_>, verdict: &Verdict, ids: Ids) -> Result<(), String> {
+    for it in verdict.assembly() {
+        let bytes = it.item().as_slice();
+        if bytes.is_empty() || Code::checked(bytes, Vec::new()).is_none() {
+            return Err(format!("error: the `asm fn` `{}` has no machine code", it.name().as_str()));
+        }
+    }
+    ids.with_own()?;
+
+    let processor = if verdict.uses_avx512() {
+        ", on a processor with x86-64-v4+vbmi2+vnni+vpopcntdq and VBMI"
+    } else {
+        ""
+    };
+    let axioms = if verdict.axioms().is_empty() { "" } else { ", if the axioms listed beside this file hold" };
+    let sentence = format!(
+        "The program `{}` for x86-64 Linux keeps the contract of its `main`{processor}{axioms}. This file is no program.\n",
+        arguments.crate_name
+    );
+    disk::write(arguments.output, sentence.as_bytes())
+}

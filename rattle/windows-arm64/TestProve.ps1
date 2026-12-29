@@ -23,21 +23,23 @@ function Assert-Proved([string]$What, [string[]]$Words, [string]$Says) {
     Write-Host "$What passes."
 }
 # It has to fail in the step whose job that is, and for the reason given. Edit is a file, a text there and what replaces it.
-function Assert-Refused([string]$What, [string[]]$Edit, [string]$Step, [string]$Reason, [string]$Crate = $sift) {
+function Assert-Refused([string]$What, [string[]]$Edit, [string]$Step, [string]$Reason, [string]$Crate = $sift, [switch]$Whole) {
     $name = Split-Path $Crate -Leaf
     $copy = "$root/$([IO.Path]::GetRandomFileName())/$name"
     [void][IO.Directory]::CreateDirectory((Split-Path $copy))
     Copy-Item -LiteralPath $Crate -Destination $copy -Recurse
     $text = [IO.File]::ReadAllText("$copy/$($Edit[0])")
+    $text = $text.ReplaceLineEndings("`n")
     if ($text.Split($Edit[1]).Count -ne 2) { throw "$($Edit[0]) should have this once: $($Edit[1])" }
     [IO.File]::WriteAllText("$copy/$($Edit[0])", $text.Replace($Edit[1], $Edit[2]))
-    $it = Invoke-Prove $copy
+    $it = Invoke-Prove (@($copy) + @(if ($Whole) { '-Whole' }))
     if ($it.Passed) { throw "$What was accepted:`n$($it.Said)" }
     if (!$it.Said.Contains("The $Step step of $name failed.") -or !$it.Said.Contains($Reason)) { throw "$What was refused for another reason:`n$($it.Said)" }
     Write-Verbose $it.Said
     Write-Host "$What is refused."
 }
 
+& "$PSScriptRoot/native/tests/prove/TestCrates.ps1"
 Assert-Proved 'A right crate' $sift 'sift is proved for x86-64 Linux, if the contracts of'
 # The code no longer does what its contract says.
 Assert-Refused 'Wrong code' @('src/lib.rt', 'if x < limit {', 'if x <= limit {') 'theorem' 'goal loop-x-preserved'
@@ -56,17 +58,40 @@ if ($Whole) {
     # After a failed write, its contract wants 1.
     Assert-Refused 'A wrong program' @('src/main.rt', 'Err(_) => 1,', 'Err(_) => 2,') 'theorem' 'known.match-copy.value 2` (found)' $cat
     Assert-Proved 'A program' @($cat, '-Whole') 'cat has a verdict'
+    $same = "$PSScriptRoot/../tests/programs/asm_identity"
+    Assert-Proved 'A program with machine code' @($same, '-Whole') 'asm_identity has a verdict'
+    # The value is in another register, so this code gives what its contract doesn't.
+    Assert-Refused 'Wrong machine code' @('specs/Lib.antt', 'mov rax (reg rdi)', 'mov rax (reg rax)') 'theorem' '`entry.general rax % 256` (left) and `entry.general rdi % 256` (right)' $same
+    # Machine code may stand for a body that only computes. The verdict sees that this one doesn't.
+    $count = 'core::sync::atomic::AtomicU64'
+    Assert-Refused 'Machine code for a body with effects' @('src/main.rt', "{`n    x`n}",
+        "{ let _old = COUNT.swap(1, core::sync::atomic::Ordering::AcqRel); x } static COUNT: $count = ${count}::new(0);") 'verdict' 'may only compute' $same -Whole
+    Assert-Proved 'A program that calls C' @("$PSScriptRoot/../tests/programs/assuming", '-Whole') 'It gets no verdict here'
     # The same words, but for one theorem and the file to write.
-    $given = @(Get-ChildItem -Path "$PSScriptRoot/build/prove-results/cat/verdict-*/words")
+    $given = @(Get-ChildItem -Path "$PSScriptRoot/build/prove-results/tests.programs.cat/verdict-*/words")
     if ($given.Count -ne 1) { throw 'The words of the verdict should be there once.' }
-    $words = @([IO.File]::ReadAllLines($given[0].FullName) | Where-Object { $_ -cnotmatch '/os\.typing$' } | ForEach-Object { $_ -creplace '^.*/cat\.mir$', "$root/cat.mir" })
+    $words = @([IO.File]::ReadAllLines($given[0].FullName) | Where-Object { $_ -cnotmatch '/os\.typing$' } | ForEach-Object { $_ -creplace '^.*/cat\.verdict$', "$root/cat.verdict" })
     [IO.File]::WriteAllLines("$root/words", [string[]]$words)
     Push-Location "$PSScriptRoot/.."
     try { $said = (& $Prover "@$root/words" 2>&1 | ForEach-Object { "$_" }) -join "`n" } finally { Pop-Location }
-    if ($LASTEXITCODE -eq 0 -or !$said.Contains('the records that were given do not show one build') -or (Test-Path -LiteralPath "$root/cat.mir")) {
+    if ($LASTEXITCODE -eq 0 -or !$said.Contains('the records that were given do not show one build') -or (Test-Path -LiteralPath "$root/cat.verdict")) {
         throw "A verdict without a crate's theorem should be refused, but:`n$said"
     }
     Write-Host "A verdict without a crate's theorem is refused."
+
+    # One of these two returns 8 where it claims 7. That has to be said, and the other still gets its verdict.
+    foreach ($it in 'importing','operations') {
+        [void][IO.Directory]::CreateDirectory("$root/both")
+        Copy-Item -LiteralPath "$PSScriptRoot/../tests/programs/$it" -Destination "$root/both/$it" -Recurse
+    }
+    $file = "$root/both/operations/src/main.rt"
+    $text = [IO.File]::ReadAllText($file)
+    if ($text.Split('address), 7)').Count -ne 2) { throw 'operations should store 7 once.' }
+    [IO.File]::WriteAllText($file, $text.Replace('address), 7)', 'address), 8)'))
+    $said = (& pwsh -NoProfile -File "$PSScriptRoot/ProvePrograms.ps1" -Prover $Prover -Folder 'windows-arm64/build/native/prove-tests/both' 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -eq 0 -or $said -cnotmatch 'verdict windows-arm64\S+/importing ' -or $said -cnotmatch 'FAILED  windows-arm64\S+/operations ' -or
+        !$said.Contains('1 programs have a verdict, and 0 libraries are proved')) { throw "One of two programs should fail, but:`n$said" }
+    Write-Host 'A wrong program among others is found.'
 }
 Write-Host 'Proof tests passed.'
 # The last wrong version left its code, which is no failure of this script.

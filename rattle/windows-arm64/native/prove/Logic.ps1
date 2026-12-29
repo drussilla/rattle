@@ -8,6 +8,13 @@ foreach ($name in 'Get-ContentDigest','Get-CallTable','Get-LogicLine') {
     . ([scriptblock]::Create($found[0].Extent.Text))
 }
 
+# Another script may be reading the file, so one that is right already stays as it is.
+function Write-IfOther([string]$Path, [byte[]]$Bytes) {
+    if ((Test-Path -LiteralPath $Path) -and [Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($Path), $Bytes)) { return }
+    [void][IO.Directory]::CreateDirectory((Split-Path $Path))
+    [IO.File]::WriteAllBytes($Path, $Bytes)
+}
+
 # Returns each library's name and folder, and the file that lists their hashes. A verdict needs the host's library too.
 function Get-Logic([string]$Destination, [switch]$ForVerdict) {
     # The functions above read these two.
@@ -31,11 +38,11 @@ function Get-Logic([string]$Destination, [switch]$ForVerdict) {
             $table = Get-CallTable
             $folders[$name] = "$Destination/call-table/src"
             # antt refuses a folder that has any other file.
-            if (Test-Path -LiteralPath "$Destination/call-table") { Remove-Item -LiteralPath "$Destination/call-table" -Recurse }
-            foreach ($path in $table.Keys) {
-                [void][IO.Directory]::CreateDirectory((Split-Path "$($folders[$name])/$path"))
-                [IO.File]::WriteAllBytes("$($folders[$name])/$path", $table[$path])
+            if (Test-Path -LiteralPath $folders[$name]) {
+                Get-ChildItem -LiteralPath $folders[$name] -File -Recurse |
+                    Where-Object { [IO.Path]::GetRelativePath($folders[$name], $_.FullName).Replace('\','/') -cnotin $table.Keys } | Remove-Item
             }
+            foreach ($path in $table.Keys) { Write-IfOther "$($folders[$name])/$path" $table[$path] }
         } else {
             $folder = switch -CaseSensitive -Regex ($label) {
                 '^antt:std$' { 'antt/lib'; break }
@@ -50,6 +57,6 @@ function Get-Logic([string]$Destination, [switch]$ForVerdict) {
         Get-LogicLine ($label -ceq 'antt:text' ? 'antt/lib/native-text' : $label) $name
     }
     $hashes = "$Destination/$($ForVerdict ? 'linux' : 'logic').hashes"
-    [IO.File]::WriteAllText($hashes, ($lines -join "`n") + "`n")
+    Write-IfOther $hashes ([Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`n"))
     [pscustomobject]@{ Folders = $folders; Hashes = $hashes }
 }

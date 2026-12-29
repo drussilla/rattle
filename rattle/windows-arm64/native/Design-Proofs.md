@@ -24,13 +24,14 @@ good evidence for the `.exe` too, but not a guarantee, and the tools don't call 
 ## Goals
 
 - **`rattle-prove.exe`**, with upstream's `logic`, `contracts`, `theorem`, `typing` and
-  `verdict --mir`, and the steps that those read from. AnTT runs inside it, as on Linux.
+  `verdict`, and the steps that those read from. AnTT runs inside it, as on Linux.
 - **`Prove.ps1`** checks a crate with its `specs` and `proofs`, and first what is below it.
 - It accepts what upstream's accepts, and refuses a wrong proof, a hole and a false contract.
 
 ## Not goals
 
-- A verdict on an `.exe`. `verdict` without `--mir` is an error that says so.
+- A verdict on an `.exe`, or a program for Linux. `verdict` writes a sentence that says what was checked, or
+  MIR with `--mir`.
 - A model of Windows, or contracts for the Windows files of the library.
 - `extern "C"`, and foreign functions in general. Only `extern "Rust"` imports work.
 - AnTT without Rust. AnTT is a Rust program on Linux too.
@@ -87,6 +88,9 @@ compiler/proving, cli, driver ── rattle.exe ── rattle-prove.exe, which i
   Windows, and its `mi_realloc` reads that heap without a check. A thread of Rattle's that first grew a block made by another
   one crashed there. [allocator.rs](prove/allocator.rs) decides that case itself, and has a test that crashed before.
 - **Long command lines.** Windows allows 32 KiB, and `core` has more files than fit. So `@FILE` stands for the words in a file.
+- **A verdict's file.** Upstream's verdict writes an executable for Linux, whose code generator isn't in this program. MIR
+  can't hold the machine code of an `asm fn`, so a verdict here writes [a sentence](prove/outcome.rt) unless it is
+  asked for MIR. It first refuses all that upstream's would: two paths with one id, and an `asm fn` without machine code.
 - **Stale files.** Upstream warns that AnTT trusts its caches. So `Prove.ps1` keys each folder of
   results by a hash of all that went into it, and never reuses part of one.
 
@@ -98,13 +102,19 @@ On a machine with 16 GB that other programs shared, on 2026-12-29:
   `Prove.ps1` lists those.
 - `core` took 486 s with one thread and committed up to 9.9 GB. `std` took 421 s, and up to 9.8 GB. With two
   threads, `core` was stopped by hand when memory got short, so whether it fits is open. Windows has to be free to grow its page file.
-- `tests/programs/cat` is proved and has a verdict, which took 42 s once the library was proved.
+- All that upstream proves of `tests/programs` is proved: 166 crates, of which 118 are programs with a verdict and 47 are
+  libraries. The last is `assuming`, a program that calls C. It is proved, but a verdict on it needs that C as built for
+  Linux. With two at once that took 42 minutes, and each verdict up to 4.5 GB. Upstream has no proof of
+  three more: `destructors/chain`, `destructors/late` and `orders/scalars`.
 - [TestProve.ps1](../TestProve.ps1) changes [sift](tests/prove/sift), a small crate, in seven ways, and each is refused in the
   step and for the reason that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom
-  and a type error. With `-Whole`, so are a `cat` that returns the wrong status, and a verdict that lacks one
-  crate's theorem.
+  and a type error. With `-Whole`, so are a `cat` that returns the wrong status, a verdict that lacks one
+  crate's theorem, machine code that gives another register, and machine code for a body with effects. A wrong program
+  among others is found, and the others still get their verdicts.
 
-**Not checked here:** the compiler's own proofs, and any program but `cat`.
+**Not checked here:** the compiler's own proofs, and the wrong versions of these programs that upstream's `variants.sh`
+has. Three programs with AVX-512 have a second build without it (`avx512.v3`, `avx512_copies.v3` and `floats.v3`),
+whose verdicts were not made. No program was run on Linux.
 
 ## Order of work
 

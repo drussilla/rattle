@@ -16,8 +16,10 @@ steps:
   theorem ROOT            check the crate's proofs/ and any --spec, and write its theorem
   typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
                           proved without this, though a verdict does it if it is missing
-  verdict --mir THEOREM...
-                          link the theorems, with dependencies first, and write their MIR
+  verdict [--mir] THEOREM...
+                          link the theorems, with dependencies first, check that the program for x86-64
+                          Linux keeps its contract, and write a sentence that says so, or its MIR
+                          with --mir, which has no room for an `asm fn`; neither is an executable
 
 options:
   --tests                   keep the crate's tests, for the harness to call, and read ForTests.antt
