@@ -9,7 +9,7 @@ param(
     # Crates of this repository that it needs, if it has no BUILD.bazel to say so.
     [string[]]$Needs = @('library/std'),
     # Prove every crate below it too, instead of relying on their contracts. A program then gets a verdict.
-    # The standard library needs up to 8 GB of memory for this.
+    # The standard library needs up to 10 GB of memory for this with one thread, and more with more.
     [switch]$Whole,
     # Only say what is unproved, of all the functions or of those whose names start so.
     [switch]$Trial,
@@ -127,6 +127,7 @@ Invoke-Alone $results {
 
 $below = @($crates.Keys | Select-Object -SkipLast 1)
 if ($Trial) { Write-Host "$($own.Name): nothing is open, but this was only a trial." }
+elseif (!$below) { Write-Host "$($own.Name) is proved for x86-64 Linux. It needs no other crate." }
 elseif (!$Whole) { Write-Host "$($own.Name) is proved for x86-64 Linux, if the contracts of $($below -join ', ') hold. They weren't proved here." }
 elseif ($own.IsProgram) { Write-Host "$($own.Name) has a verdict: the program for x86-64 Linux keeps its contract." }
 else { Write-Host "$($own.Name) and all below it are proved for x86-64 Linux." }

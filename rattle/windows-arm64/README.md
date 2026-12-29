@@ -47,7 +47,7 @@ theorem. AnTT is a Rust program, so this one needs cargo to build. `rattle.exe` 
 
 ```powershell
 ./BuildProver.ps1 -Command build/command/rattle.exe
-./TestProve.ps1 -Prover build/prove/rattle-prove.exe
+./TestProve.ps1 -Prover build/prove/rattle-prove.exe   # with -Whole: the library and a program too
 ./Prove.ps1 native/tests/prove/sift -Prover build/prove/rattle-prove.exe
 ```
 
@@ -55,8 +55,8 @@ theorem. AnTT is a Rust program, so this one needs cargo to build. `rattle.exe` 
 [sift](native/tests/prove/sift) is.
 
 - It relies on the contracts of the crates below, and says so. `-Whole` proves those too, and
-  gives a program its verdict. That hasn't been run here yet:
-  upstream reserves about 8 GB for `core` and for `std`.
+  gives a program its verdict. `core` and `std` took 7 to 8 minutes
+  each with `-Threads 1`, and committed up to 10 GB. More threads take more memory.
 - `-Trial` only says what is unproved, and `-Only find` only of `find`.
 - The first run checks the logic and the library's contracts, which took 5 minutes with 8 threads.
   `core`'s contracts committed up to 6 GB. Results are kept in `build/prove-results`, and used

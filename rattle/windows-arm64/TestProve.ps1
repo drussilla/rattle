@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Test what BuildProver.ps1 made: it proves a crate, and refuses wrong versions of it. Whole also proves the standard
-# library and a program, which needs up to 8 GB of memory.
+# library and a program, and refuses wrong versions of that. That needs up to 10 GB of memory with one thread, and more with more.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Prover, [switch]$Whole, [ValidateRange(1,64)][int]$Threads = 4)
 $ErrorActionPreference = 'Stop'
@@ -23,16 +23,17 @@ function Assert-Proved([string]$What, [string[]]$Words, [string]$Says) {
     Write-Host "$What passes."
 }
 # It has to fail in the step whose job that is, and for the reason given. Edit is a file, a text there and what replaces it.
-function Assert-Refused([string]$What, [string[]]$Edit, [string]$Step, [string]$Reason) {
-    $copy = "$root/$([IO.Path]::GetRandomFileName())/sift"
+function Assert-Refused([string]$What, [string[]]$Edit, [string]$Step, [string]$Reason, [string]$Crate = $sift) {
+    $name = Split-Path $Crate -Leaf
+    $copy = "$root/$([IO.Path]::GetRandomFileName())/$name"
     [void][IO.Directory]::CreateDirectory((Split-Path $copy))
-    Copy-Item -LiteralPath $sift -Destination $copy -Recurse
+    Copy-Item -LiteralPath $Crate -Destination $copy -Recurse
     $text = [IO.File]::ReadAllText("$copy/$($Edit[0])")
     if ($text.Split($Edit[1]).Count -ne 2) { throw "$($Edit[0]) should have this once: $($Edit[1])" }
     [IO.File]::WriteAllText("$copy/$($Edit[0])", $text.Replace($Edit[1], $Edit[2]))
     $it = Invoke-Prove $copy
     if ($it.Passed) { throw "$What was accepted:`n$($it.Said)" }
-    if (!$it.Said.Contains("The $Step step of sift failed.") -or !$it.Said.Contains($Reason)) { throw "$What was refused for another reason:`n$($it.Said)" }
+    if (!$it.Said.Contains("The $Step step of $name failed.") -or !$it.Said.Contains($Reason)) { throw "$What was refused for another reason:`n$($it.Said)" }
     Write-Verbose $it.Said
     Write-Host "$What is refused."
 }
@@ -51,7 +52,21 @@ Assert-Refused 'A spec with a type error' @('specs/Lib.antt', 'below _ [] = []',
 
 if ($Whole) {
     Assert-Proved 'The standard library' @("$PSScriptRoot/../library/std", '-Whole') 'std and all below it are proved for x86-64 Linux.'
-    Assert-Proved 'A program' @("$PSScriptRoot/../tests/programs/cat", '-Whole') 'cat has a verdict'
+    $cat = "$PSScriptRoot/../tests/programs/cat"
+    # After a failed write, its contract wants 1.
+    Assert-Refused 'A wrong program' @('src/main.rt', 'Err(_) => 1,', 'Err(_) => 2,') 'theorem' 'known.match-copy.value 2` (found)' $cat
+    Assert-Proved 'A program' @($cat, '-Whole') 'cat has a verdict'
+    # The same words, but for one theorem and the file to write.
+    $given = @(Get-ChildItem -Path "$PSScriptRoot/build/prove-results/cat/verdict-*/words")
+    if ($given.Count -ne 1) { throw 'The words of the verdict should be there once.' }
+    $words = @([IO.File]::ReadAllLines($given[0].FullName) | Where-Object { $_ -cnotmatch '/os\.typing$' } | ForEach-Object { $_ -creplace '^.*/cat\.mir$', "$root/cat.mir" })
+    [IO.File]::WriteAllLines("$root/words", [string[]]$words)
+    Push-Location "$PSScriptRoot/.."
+    try { $said = (& $Prover "@$root/words" 2>&1 | ForEach-Object { "$_" }) -join "`n" } finally { Pop-Location }
+    if ($LASTEXITCODE -eq 0 -or !$said.Contains('the records that were given do not show one build') -or (Test-Path -LiteralPath "$root/cat.mir")) {
+        throw "A verdict without a crate's theorem should be refused, but:`n$said"
+    }
+    Write-Host "A verdict without a crate's theorem is refused."
 }
 Write-Host 'Proof tests passed.'
 # The last wrong version left its code, which is no failure of this script.

@@ -1,6 +1,6 @@
 # Checking proofs on Windows ARM64
 
-Status: built on 2026-12-28, but for `core` and `std`, which [weren't proved here](#what-was-checked). Linux stays as it is.
+Status: built, on 2026-12-29. [What was checked](#what-was-checked) is below. Linux stays as it is.
 
 ## Intent
 
@@ -92,20 +92,19 @@ compiler/proving, cli, driver ── rattle.exe ── rattle-prove.exe, which i
 
 ## What was checked
 
-On a machine with 16 GB that other programs shared, on 2026-12-28:
+On a machine with 16 GB that other programs shared, on 2026-12-29:
 
-- The logic, and the contracts of all seven crates of the library, are accepted.
-- `global`, `access`, `os`, `heap` and `alloc` are proved, each if the contracts below it hold. So is
-  [sift](tests/prove/sift), a crate for the tests.
-- [TestProve.ps1](../TestProve.ps1) changes sift in seven ways, and each is refused in the step and for the reason
-  that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom and a type error.
+- The logic is accepted, and all seven crates of the library are proved. Upstream leaves some of their modules unproved, and
+  `Prove.ps1` lists those.
+- `core` took 486 s with one thread and committed up to 9.9 GB. `std` took 421 s, and up to 9.8 GB. With two
+  threads, `core` didn't fit. Windows has to be free to grow its page file.
+- `tests/programs/cat` is proved and has a verdict, which took 42 s once the library was proved.
+- [TestProve.ps1](../TestProve.ps1) changes [sift](tests/prove/sift), a small crate, in seven ways, and each is refused in the
+  step and for the reason that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom
+  and a type error. With `-Whole`, so are a `cat` that returns the wrong status, and a verdict that lacks one
+  crate's theorem.
 
-**Not checked here:**
-
-- The theorems of `core` and `std`. `core`'s needed more than 8 GB of commit with two threads and more
-  than 7 GB with one, and was stopped, not refused. Nothing tried `std`'s, which upstream gives as much.
-- So `-Whole` hasn't run, and no program has had a verdict.
-- The compiler's own proofs.
+**Not checked here:** the compiler's own proofs, and any program but `cat`.
 
 ## Order of work
 
