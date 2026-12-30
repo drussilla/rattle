@@ -1,0 +1,47 @@
+//! Asking Windows for a host's addresses. It knows the hosts file, the name servers and rules such as a VPN's.
+
+use os::windows::error::Code;
+use os::windows::host::{self, NO_ADDRESS, NO_ANSWER, TRY_AGAIN, UNKNOWN};
+use crate::io::{self, Error, message};
+use crate::net::encoding::decode;
+use crate::net::socket::RawAddress;
+use crate::net::SocketAddr;
+use crate::os::windows::{error_of, wide};
+use crate::vec::Vec;
+
+/// The IPv4 addresses and then the IPv6 ones, as upstream's own resolver has them. Windows puts IPv6 first, where a
+/// server on this machine often isn't.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub(super) fn look_up(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    // Windows takes no name to mean this machine.
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return Err(why(UNKNOWN));
+    }
+    let mut hosts = host::find(wide::of_name(name.as_bytes())?.as_slice()).map_err(why)?;
+    let (mut found, mut later) = (Vec::new(), Vec::new());
+    let mut bytes = [0; host::ROOM];
+    while let Some(size) = hosts.next(&mut bytes) {
+        let mut address = RawAddress::new(bytes[0]);
+        address.push(bytes.split_at(size.max(2)).0.split_at(2).1);
+        if let Ok(mut address) = decode(address) {
+            address.set_port(port);
+            let list = if address.is_ipv4() { &mut found } else { &mut later };
+            list.push(address);
+        }
+    }
+    found.append(&mut later);
+    if found.is_empty() { Err(why(UNKNOWN)) } else { Ok(found) }
+}
+
+/// With upstream's messages.
+fn why(code: Code) -> Error {
+    if code == UNKNOWN || code == NO_ADDRESS {
+        Error::with_message(message!(Uncategorized, "failed to lookup address information: the name isn't known"))
+    } else if code == TRY_AGAIN || code == NO_ANSWER {
+        Error::with_message(message!(Uncategorized, "failed to lookup address information: no name server answered"))
+    } else {
+        error_of(code)
+    }
+}

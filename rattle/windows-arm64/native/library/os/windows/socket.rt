@@ -1,0 +1,248 @@
+//! Sockets, for TCP and UDP.
+//!
+//! One is its handle, in the 32 bits that Windows promises to need. Windows closes and copies it by other calls than
+//! a file's. An address is the bytes of Windows's `sockaddr`.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use super::calls;
+use super::calls::network::{self, Piece};
+use super::error::Code;
+
+pub const FAMILY_V4: u8 = 2;
+pub const FAMILY_V6: u8 = 23;
+
+pub const STREAM: u32 = 1;
+pub const DATAGRAMS: u32 = 2;
+
+pub const WOULD_BLOCK: Code = Code(10035);
+const TOO_LONG: Code = Code(10040);
+const SHUT_DOWN: Code = Code(10058);
+const INVALID_PARAMETER: Code = Code(10022);
+
+/// `FIONBIO`
+const NONBLOCKING: u32 = 0x8004_667e;
+/// `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET`
+const REPORT_NO_PORT: u32 = 0x9800_000c;
+const REPORT_NO_PATH: u32 = 0x9800_000f;
+
+/// Leaves what it receives to be received again.
+const PEEK: u32 = 2;
+
+const FAILED: u32 = u32::MAX;
+const NO_SOCKET: usize = usize::MAX;
+
+/// The most bytes for one call. Its size has 31 bits.
+const MOST: usize = 1 << 30;
+
+static IS_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Windows wants this before all else. Two threads may both do it.
+pub(super) fn start() -> Result<(), Code> {
+    if IS_STARTED.load(Ordering::Acquire) { return Ok(()); }
+    let code = network::startup();
+    if code != 0 { return Err(Code(code)); }
+    IS_STARTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn last() -> Code {
+    Code(network::last_error())
+}
+
+fn done(is_done: bool) -> Result<(), Code> {
+    if is_done { Ok(()) } else { Err(last()) }
+}
+
+fn handle_of(socket: u32) -> usize {
+    (socket.cast_signed() as isize).cast_unsigned()
+}
+
+fn owned(handle: usize) -> Result<u32, Code> {
+    if handle == NO_SOCKET { Err(last()) } else { Ok((handle & 0xffff_ffff) as u32) }
+}
+
+fn limited(size: usize) -> u32 {
+    (if size > MOST { MOST } else { size }) as u32
+}
+
+/// No process that this one starts inherits it.
+pub fn open(family: u8, kind: u32) -> Result<u32, Code> {
+    start()?;
+    let socket = owned(network::socket(family as u32, kind))?;
+    if kind == DATAGRAMS && let Err(code) = report_lost(socket, false) {
+        let _ = close(socket);
+        return Err(code);
+    }
+    Ok(socket)
+}
+
+pub fn close(socket: u32) -> Result<(), Code> {
+    done(unsafe { network::close(handle_of(socket)) })
+}
+
+/// Another handle for the same socket.
+pub fn duplicate(socket: u32) -> Result<u32, Code> {
+    let mut description = [0u32; 157];
+    done(network::describe(handle_of(socket), calls::get_current_process_id(), &mut description))?;
+    owned(unsafe { network::socket_from(&description) })
+}
+
+/// Whether receiving fails after a datagram that couldn't be delivered. Windows does so unless it is told not to, and
+/// then a client that is gone stops a server.
+pub fn report_lost(socket: u32, is_on: bool) -> Result<(), Code> {
+    done(network::control(handle_of(socket), REPORT_NO_PORT, is_on as u32))?;
+    done(network::control(handle_of(socket), REPORT_NO_PATH, is_on as u32))
+}
+
+pub fn set_nonblocking(socket: u32, is_on: bool) -> Result<(), Code> {
+    done(network::control(handle_of(socket), NONBLOCKING, is_on as u32))
+}
+
+pub fn bind(socket: u32, address: &[u8]) -> Result<(), Code> {
+    done(unsafe { network::bind(handle_of(socket), address.as_ptr(), limited(address.len())) })
+}
+
+pub fn listen(socket: u32, backlog: u32) -> Result<(), Code> {
+    done(network::listen(handle_of(socket), backlog))
+}
+
+/// The new socket, and the size of its peer's address. It blocks, whether or not the listener does.
+pub fn accept(socket: u32, peer: &mut [u8]) -> Result<(u32, u32), Code> {
+    let mut size = limited(peer.len());
+    let accepted = owned(unsafe { network::accept(handle_of(socket), peer.as_mut_ptr(), &mut size) })?;
+    if let Err(code) = set_nonblocking(accepted, false) {
+        let _ = close(accepted);
+        return Err(code);
+    }
+    Ok((accepted, size))
+}
+
+/// A nonblocking socket gives `WOULD_BLOCK`, and goes on with it.
+pub fn connect(socket: u32, address: &[u8]) -> Result<(), Code> {
+    done(unsafe { network::connect(handle_of(socket), address.as_ptr(), limited(address.len())) })
+}
+
+/// Whether the connection is there or has failed. Otherwise the time is up.
+pub fn wait_for_connection(socket: u32, milliseconds: u32) -> Result<bool, Code> {
+    let count = network::wait_for_connection(handle_of(socket), milliseconds);
+    if count == FAILED { Err(last()) } else { Ok(count > 0) }
+}
+
+/// 0 is for reading, 1 for writing and 2 for both.
+pub fn shutdown(socket: u32, how: u32) -> Result<(), Code> {
+    done(network::shutdown(handle_of(socket), how))
+}
+
+/// The result is the size of the address.
+pub fn local_address(socket: u32, out: &mut [u8]) -> Result<u32, Code> {
+    let mut size = limited(out.len());
+    done(unsafe { network::local_address(handle_of(socket), out.as_mut_ptr(), &mut size) })?;
+    Ok(size)
+}
+
+/// As `local_address`.
+pub fn peer_address(socket: u32, out: &mut [u8]) -> Result<u32, Code> {
+    let mut size = limited(out.len());
+    done(unsafe { network::peer_address(handle_of(socket), out.as_mut_ptr(), &mut size) })?;
+    Ok(size)
+}
+
+/// What Windows says of a datagram that is too long, or of a direction that has ended, is no error elsewhere.
+fn received(count: u32, room: u32) -> Result<usize, Code> {
+    if count != FAILED { return Ok(count as usize); }
+    let code = last();
+    if code == TOO_LONG { Ok(room as usize) } else if code == SHUT_DOWN { Ok(0) } else { Err(code) }
+}
+
+/// The result is 0 at the end of a stream. A datagram that is too long loses its end.
+pub fn receive(socket: u32, buffer: &mut [u8], peeks: bool) -> Result<usize, Code> {
+    let room = limited(buffer.len());
+    let flags = if peeks { PEEK } else { 0 };
+    received(unsafe { network::receive(handle_of(socket), buffer.as_mut_ptr(), room, flags) }, room)
+}
+
+/// As `receive`, and the size of the sender's address.
+pub fn receive_from(socket: u32, buffer: &mut [u8], peeks: bool, sender: &mut [u8]) -> Result<(usize, u32), Code> {
+    let room = limited(buffer.len());
+    let mut size = limited(sender.len());
+    let flags = if peeks { PEEK } else { 0 };
+    let count = unsafe {
+        network::receive_from(handle_of(socket), buffer.as_mut_ptr(), room, flags, sender.as_mut_ptr(), &mut size)
+    };
+    Ok((received(count, room)?, size))
+}
+
+/// Fewer bytes may be sent than there are.
+pub fn send(socket: u32, bytes: &[u8]) -> Result<usize, Code> {
+    let count = unsafe { network::send(handle_of(socket), bytes.as_ptr(), limited(bytes.len())) };
+    if count == FAILED { Err(last()) } else { Ok(count as usize) }
+}
+
+pub fn send_to(socket: u32, bytes: &[u8], address: &[u8]) -> Result<usize, Code> {
+    let (size, address_size) = (limited(bytes.len()), limited(address.len()));
+    let count = unsafe {
+        network::send_to(handle_of(socket), bytes.as_ptr(), size, address.as_ptr(), address_size)
+    };
+    if count == FAILED { Err(last()) } else { Ok(count as usize) }
+}
+
+/// Buffers for one call. It has room for some, and leaves out the empty ones.
+#[derive(Drop)]
+pub struct Pieces {
+    pieces: [Piece; 64],
+    count: usize,
+    size: usize,
+}
+
+impl Pieces {
+    pub fn new() -> Pieces {
+        Pieces { pieces: [Piece { size: 0, start: core::ptr::null_mut() }; 64], count: 0, size: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether there may be room for another. The bytes have to stay until the call.
+    pub unsafe fn add(&mut self, start: *mut u8, size: usize) -> bool {
+        let left = MOST - self.size;
+        let size = if size > left { left } else { size };
+        if size > 0 {
+            self.pieces[self.count] = Piece { size: size as u32, start };
+            self.count += 1;
+            self.size += size;
+        }
+        self.count < 64 && self.size < MOST
+    }
+}
+
+/// As `receive`, for a stream.
+pub unsafe fn receive_pieces(socket: u32, pieces: &Pieces) -> Result<usize, Code> {
+    let mut count = 0u32;
+    let is_done = unsafe {
+        network::receive_pieces(handle_of(socket), pieces.pieces.as_ptr(), pieces.count as u32, &mut count)
+    };
+    received(if is_done { count } else { FAILED }, 0)
+}
+
+/// As `send`.
+pub unsafe fn send_pieces(socket: u32, pieces: &Pieces) -> Result<usize, Code> {
+    let mut count = 0u32;
+    done(unsafe {
+        network::send_pieces(handle_of(socket), pieces.pieces.as_ptr(), pieces.count as u32, &mut count)
+    })?;
+    Ok(count as usize)
+}
+
+/// The levels and names of options are Windows's.
+pub fn set_option(socket: u32, level: u32, name: u32, value: &[u8]) -> Result<(), Code> {
+    if value.len() > 128 { return Err(INVALID_PARAMETER); }
+    done(unsafe { network::set_option(handle_of(socket), level, name, value.as_ptr(), value.len() as u32) })
+}
+
+pub fn option(socket: u32, level: u32, name: u32) -> Result<u32, Code> {
+    match network::get_option(handle_of(socket), level, name) {
+        Some(value) => Ok(value),
+        None => Err(last()),
+    }
+}

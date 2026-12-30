@@ -1,0 +1,9 @@
+//= no method `into_raw_fd`
+//! Windows closes a socket by another call than a file, so none has a descriptor.
+
+use std::os::fd::IntoRawFd;
+
+fn main() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    println!("{}", listener.into_raw_fd());
+}

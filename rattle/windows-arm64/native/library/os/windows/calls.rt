@@ -7,6 +7,8 @@
 //!
 //! The names that start with `rattle!` are the back end's own.
 
+pub mod network;
+
 /// Stands for this process.
 const THIS_PROCESS: usize = usize::MAX;
 

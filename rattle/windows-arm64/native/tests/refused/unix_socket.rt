@@ -1,0 +1,7 @@
+//= UnknownName) unix
+//! Windows's sockets of that kind differ too much from Unix's.
+
+fn main() {
+    let result = std::os::unix::net::UnixStream::connect("a.socket");
+    println!("{}", result.is_err());
+}

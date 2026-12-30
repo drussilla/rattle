@@ -1,0 +1,10 @@
+//= uses WS2_32.dll
+#![dialect(Rust)]
+//! Winsock has to be started before the first name too, not only before the first socket.
+
+use std::net::ToSocketAddrs;
+
+fn main() {
+    assert!("localhost:1".to_socket_addrs().unwrap().next().is_some());
+    println!("ok");
+}

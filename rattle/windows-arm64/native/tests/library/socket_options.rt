@@ -1,0 +1,99 @@
+//= uses WS2_32.dll
+#![dialect(Rust)]
+
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+fn keeps_times() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(socket.read_timeout().unwrap().is_none() && socket.write_timeout().unwrap().is_none());
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_millis(1500))).unwrap();
+    assert!(socket.read_timeout().unwrap() == Some(Duration::from_secs(3)));
+    assert!(socket.write_timeout().unwrap() == Some(Duration::from_millis(1500)));
+
+    // Windows takes 0 for "forever", and counts whole milliseconds in 32 bits.
+    let error = socket.set_read_timeout(Some(Duration::ZERO)).err().unwrap();
+    assert!(error.kind() == ErrorKind::InvalidInput);
+    socket.set_read_timeout(Some(Duration::from_nanos(1))).unwrap();
+    assert!(socket.read_timeout().unwrap() == Some(Duration::from_millis(1)));
+    let start = Instant::now();
+    assert!(socket.recv(&mut [0; 1]).err().unwrap().kind() == ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    socket.set_read_timeout(Some(Duration::from_micros(1001))).unwrap();
+    assert!(socket.read_timeout().unwrap() == Some(Duration::from_millis(2)));
+    for long in [Duration::from_secs(60 * 24 * 3600), Duration::MAX, Duration::from_millis(1 << 32)] {
+        socket.set_read_timeout(Some(long)).unwrap();
+        assert!(socket.read_timeout().unwrap().unwrap() > Duration::from_secs(49 * 24 * 3600));
+    }
+    socket.set_read_timeout(None).unwrap();
+    assert!(socket.read_timeout().unwrap().is_none());
+}
+
+fn keeps_switches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    for is_on in [true, false] {
+        stream.set_nodelay(is_on).unwrap();
+        assert!(stream.nodelay().unwrap() == is_on);
+    }
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(!socket.broadcast().unwrap());
+    for is_on in [true, false] {
+        socket.set_broadcast(is_on).unwrap();
+        assert!(socket.broadcast().unwrap() == is_on);
+        socket.set_multicast_loop_v4(is_on).unwrap();
+        assert!(socket.multicast_loop_v4().unwrap() == is_on);
+    }
+    let socket = UdpSocket::bind("[::1]:0").unwrap();
+    for is_on in [true, false] {
+        socket.set_multicast_loop_v6(is_on).unwrap();
+        assert!(socket.multicast_loop_v6().unwrap() == is_on);
+    }
+
+    listener.set_ttl(10).unwrap();
+    stream.set_ttl(20).unwrap();
+    assert!(listener.ttl().unwrap() == 10 && stream.ttl().unwrap() == 20);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_ttl(30).unwrap();
+    socket.set_multicast_ttl_v4(40).unwrap();
+    assert!(socket.ttl().unwrap() == 30 && socket.multicast_ttl_v4().unwrap() == 40);
+    assert!(socket.set_ttl(256).is_err());
+}
+
+/// The loopback's index is 1.
+fn joins_groups() {
+    let (v4, v6) = (Ipv4Addr::new(239, 1, 2, 3), Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x123));
+    let member = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = SocketAddr::new(v4.into(), member.local_addr().unwrap().port());
+    member.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Only the second reaches it. Windows may refuse the first, since nobody here is in the group.
+    let _ = sender.send_to(&[1], to);
+    member.join_multicast_v4(&v4, &Ipv4Addr::LOCALHOST).unwrap();
+    sender.send_to(&[2], to).unwrap();
+    let mut buffer = [0u8; 1];
+    assert!(member.recv(&mut buffer).unwrap() == 1 && buffer[0] == 2);
+    member.leave_multicast_v4(&v4, &Ipv4Addr::LOCALHOST).unwrap();
+    assert!(member.leave_multicast_v4(&v4, &Ipv4Addr::LOCALHOST).is_err());
+
+    let member = UdpSocket::bind("[::1]:0").unwrap();
+    member.join_multicast_v6(&v6, 1).unwrap();
+    assert!(member.join_multicast_v6(&v6, 1).is_err());
+    member.leave_multicast_v6(&v6, 1).unwrap();
+    assert!(member.leave_multicast_v6(&v6, 1).is_err());
+}
+
+fn has_no_error() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(socket.take_error().unwrap().is_none());
+}
+
+fn main() {
+    keeps_times();
+    keeps_switches();
+    joins_groups();
+    has_no_error();
+    println!("ok");
+}

@@ -1,0 +1,62 @@
+//! The addresses of a host's name, as this PC's settings have it.
+
+use super::calls::network::{self, Found};
+use super::error::Code;
+use super::socket::{self, STREAM};
+
+pub const UNKNOWN: Code = Code(11001);
+pub const TRY_AGAIN: Code = Code(11002);
+pub const NO_ANSWER: Code = Code(11003);
+pub const NO_ADDRESS: Code = Code(11004);
+
+const INVALID_PARAMETER: Code = Code(10022);
+
+/// The most bytes of an address.
+pub const ROOM: usize = 28;
+
+/// A list that Windows made. Dropping it gives it back.
+pub struct Hosts {
+    first: *const Found,
+    next: *const Found,
+}
+
+/// The name ends in a zero. This waits for as long as Windows does.
+pub fn find(name: &[u16]) -> Result<Hosts, Code> {
+    if name.len() == 0 || name[name.len() - 1] != 0 { return Err(INVALID_PARAMETER); }
+    socket::start()?;
+    // Otherwise each address is there once for each kind of socket.
+    let wanted = Found {
+        flags: 0,
+        family: 0,
+        kind: STREAM,
+        protocol: 0,
+        size: 0,
+        name: core::ptr::null(),
+        address: core::ptr::null(),
+        next: core::ptr::null(),
+    };
+    let mut first: *const Found = core::ptr::null();
+    let code = unsafe { network::find_host(name.as_ptr(), &wanted, &mut first) };
+    if code == 0 { Ok(Hosts { first, next: first }) } else { Err(Code(code)) }
+}
+
+impl Hosts {
+    /// The size of the next address, whose bytes `out` gets. It skips one that has no room, which is no internet address.
+    pub fn next(&mut self, out: &mut [u8; 28]) -> Option<usize> {
+        while !self.next.is_null() {
+            let it = unsafe { *self.next };
+            self.next = it.next;
+            if it.size <= ROOM {
+                unsafe { core::ptr::copy_nonoverlapping(it.address, out.as_mut_ptr(), it.size) };
+                return Some(it.size);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Hosts {
+    fn drop(&mut self) {
+        unsafe { network::free_hosts(self.first) };
+    }
+}

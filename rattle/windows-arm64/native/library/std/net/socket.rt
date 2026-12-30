@@ -1,0 +1,324 @@
+//! A socket for TCP or UDP. Upstream's contracts describe Linux's calls, so there are none here.
+
+mod address;
+mod options;
+
+pub(crate) use address::RawAddress;
+
+use core::time::Duration;
+use os::windows::error::Code;
+use os::windows::socket::{self as native, Pieces};
+use crate::io::{self, Error, ErrorKind, IoSlice, IoSliceMut, Write, message};
+use crate::net::Shutdown;
+use crate::os::windows::error_of;
+use crate::time::Instant;
+use crate::vec::Vec;
+
+pub(crate) const AF_INET: u8 = native::FAMILY_V4;
+pub(crate) const AF_INET6: u8 = native::FAMILY_V6;
+
+const ROOM: usize = 128;
+
+/// How much `read_to_end` reads at once.
+const CHUNK: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Family {
+    V4,
+    V6,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Stream,
+    Datagrams,
+}
+
+/// Dropping it closes it. It is no descriptor, since Windows closes a file in another way.
+pub(crate) struct Socket {
+    handle: u32,
+}
+
+impl Drop for Socket {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        let _ = native::close(self.handle);
+    }
+}
+
+/// What a call gives, as an `io::Result`.
+fn told<T: Drop>(outcome: Result<T, Code>) -> io::Result<T> {
+    outcome.map_err(error_of)
+}
+
+fn is_no_address(address: &[u8]) -> bool {
+    address.is_empty() || address.len() > ROOM
+}
+
+impl Socket {
+    pub(super) fn handle(&self) -> u32 {
+        self.handle
+    }
+
+    // ---- Making one
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn new(family: Family, kind: Kind) -> io::Result<Socket> {
+        let family = match family {
+            Family::V4 => AF_INET,
+            Family::V6 => AF_INET6,
+        };
+        let kind = match kind {
+            Kind::Stream => native::STREAM,
+            Kind::Datagrams => native::DATAGRAMS,
+        };
+        Ok(Socket { handle: told(native::open(family, kind))? })
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn try_clone(&self) -> io::Result<Socket> {
+        Ok(Socket { handle: told(native::duplicate(self.handle))? })
+    }
+
+    // ---- Connecting
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn bind(&self, address: &[u8]) -> io::Result<()> {
+        if is_no_address(address) {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        told(native::bind(self.handle, address))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn listen(&self, backlog: u32) -> io::Result<()> {
+        told(native::listen(self.handle, backlog))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn accept(&self) -> io::Result<(Socket, RawAddress)> {
+        let mut address = [0; ROOM];
+        let (handle, size) = told(native::accept(self.handle, &mut address))?;
+        Ok((Socket { handle }, RawAddress::filled(address, size.to_le_bytes())))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn connect(&self, address: &[u8]) -> io::Result<()> {
+        if is_no_address(address) {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        told(native::connect(self.handle, address))
+    }
+
+    /// As `connect`, for datagrams. From now on it reports one that is lost, as Linux does.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn choose_peer(&self, address: &[u8]) -> io::Result<()> {
+        self.connect(address)?;
+        told(native::report_lost(self.handle, true))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn connect_timeout(&self, address: &[u8], timeout: Duration) -> io::Result<()> {
+        if is_no_address(address) {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        self.set_nonblocking(true)?;
+        let answer = native::connect(self.handle, address);
+        self.set_nonblocking(false)?;
+        match answer {
+            Err(code) if code == native::WOULD_BLOCK => {}
+            answer => return told(answer),
+        }
+        if timeout.is_zero() {
+            return Err(zero_timeout());
+        }
+
+        let start = Instant::try_now()?;
+        while let Some(left) = timeout.checked_sub(Instant::try_now()?.duration_since(start)) {
+            let millis = left.as_millis();
+            let millis = if millis < 0x7fff_ffff { millis as u32 + 1 } else { 0x7fff_ffff };
+            if told(native::wait_for_connection(self.handle, millis))? {
+                return match self.take_error()? {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+            }
+        }
+        Err(Error::with_message(message!(TimedOut, "connection timed out")))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        let how = match how {
+            Shutdown::Read => 0,
+            Shutdown::Write => 1,
+            Shutdown::Both => 2,
+        };
+        told(native::shutdown(self.handle, how))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn local_address(&self) -> io::Result<RawAddress> {
+        let mut address = [0; ROOM];
+        let size = told(native::local_address(self.handle, &mut address))?;
+        Ok(RawAddress::filled(address, size.to_le_bytes()))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn peer_address(&self) -> io::Result<RawAddress> {
+        let mut address = [0; ROOM];
+        let size = told(native::peer_address(self.handle, &mut address))?;
+        Ok(RawAddress::filled(address, size.to_le_bytes()))
+    }
+
+    // ---- Streams
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Windows would wait for something to be there.
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        told(native::receive(self.handle, buffer, false))
+    }
+
+    /// On an error, what was read so far stays.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn read_to_end(&self, bytes: &mut Vec<u8>) -> io::Result<usize> {
+        let start = bytes.len();
+        let mut chunk = [0; CHUNK];
+        loop {
+            let count = self.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(bytes.len() - start);
+            }
+            bytes.extend_from_bytes(chunk.split_at(count).0);
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn read_vectored(&self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let mut pieces = Pieces::new();
+        for buffer in buffers {
+            let size = buffer.len();
+            if !unsafe { pieces.add(buffer.as_mut_ptr(), size) } {
+                break;
+            }
+        }
+        if pieces.is_empty() {
+            return Ok(0);
+        }
+        told(unsafe { native::receive_pieces(self.handle, &pieces) })
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        told(native::send(self.handle, bytes))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn write_vectored(&self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut pieces = Pieces::new();
+        for buffer in buffers {
+            // Windows only reads them.
+            if !unsafe { pieces.add(buffer.as_ptr() as *mut u8, buffer.len()) } {
+                break;
+            }
+        }
+        if pieces.is_empty() {
+            return Ok(0);
+        }
+        told(unsafe { native::send_pieces(self.handle, &pieces) })
+    }
+
+    // ---- Datagrams
+
+    /// What it peeks at stays to be received.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn receive_data(&self, buffer: &mut [u8], peeks: bool) -> io::Result<usize> {
+        told(native::receive(self.handle, buffer, peeks))
+    }
+
+    /// It also gives the sender.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn receive(&self, buffer: &mut [u8], peeks: bool) -> io::Result<(usize, RawAddress)> {
+        let mut sender = [0; ROOM];
+        let (count, size) = told(native::receive_from(self.handle, buffer, peeks, &mut sender))?;
+        Ok((count, RawAddress::filled(sender, size.to_le_bytes())))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn send_to(&self, bytes: &[u8], address: &[u8]) -> io::Result<usize> {
+        if is_no_address(address) {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        told(native::send_to(self.handle, bytes, address))
+    }
+}
+
+fn zero_timeout() -> Error {
+    Error::with_message(message!(InvalidInput, "cannot set a 0 duration timeout"))
+}
+
+/// For a stream's `write_all`.
+impl Write for &Socket {
+    ghost write_gives = { λ _ bytes result _. specs.streams.AtMost bytes result };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Socket::write(*self, bytes)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::write_whole(self, bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

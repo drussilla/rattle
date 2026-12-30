@@ -8,11 +8,12 @@ function Edit-Text([string]$Path, [string]$Old, [string]$New) {
 
 function Edit-Library([string]$Os, [string]$Std) {
     Edit-Text "$Os/lib.rt" "pub mod thread_local;`n" "pub mod thread_local;`npub mod windows;`n"
-    Edit-Text "$Std/os.rt" "pub mod unix;`n" "pub mod unix;`npub mod windows;`n"
+    Edit-Text "$Std/os.rt" "pub mod unix;`n" "pub mod windows;`n"
     Edit-Streams $Std
     Edit-Files $Std
     Edit-Paths $Std
     Edit-Environment $Std
+    Edit-Network $Std
 }
 
 # Reading and writing. An `Errno` holds Windows's number, and none of those means that
@@ -189,6 +190,7 @@ function Edit-Files([string]$Std) {
     Edit-Text "$Std/fs.rt" "pub(crate) mod ownership;`n" ''
     Edit-Text "$Std/fs/logged.rt" "pub use crate::fs::directory::Names;`n" ''
     Edit-Text "$Std/os/linux.rt" "pub mod fs;`n" ''
+    Edit-Text "$Std/os/linux.rt" "pub mod net;`n" ''
 
     Edit-Text "$Std/os/fd/owned.rt" "use crate::os::linux;`n" "use crate::os::windows::error_of;`nuse os::windows::file as native;`n"
     Edit-Text "$Std/os/fd/owned.rt" "const F_DUPFD_CLOEXEC: u32 = 1030;`n" ''
@@ -382,4 +384,136 @@ fn listed_home(line: &[u8], user: u32) -> Option<&[u8]> {
     Edit-Text "$Std/thread/builder.rt" 'const TRY_AGAIN: i32 = 11;' 'const NOT_ENOUGH_MEMORY: i32 = 8;'
     Edit-Text "$Std/thread/builder.rt" 'from_raw_os_error(TRY_AGAIN)' 'from_raw_os_error(NOT_ENOUGH_MEMORY)'
     Edit-Text "$Std/thread/builder.rt" "doesn't pass on Linux's number" "doesn't pass on Windows's number"
+}
+
+# Sockets. net/socket.rt has what calls Windows.
+function Edit-Network([string]$Std) {
+    # Windows closes and copies a socket by other calls than a file, so none is a descriptor.
+    Edit-Text "$Std/net/tcp.rt" @'
+use crate::os::fd::{
+    AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd, descriptor_impls,
+};
+'@ ''
+    Edit-Text "$Std/net/tcp.rt" "descriptor_impls!(TcpStream, Socket);`n`n" ''
+    Edit-Text "$Std/net/tcp.rt" "descriptor_impls!(TcpListener, Socket);`n`n" ''
+    Edit-Text "$Std/net/udp.rt" "use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd, descriptor_impls};`n" ''
+    Edit-Text "$Std/net/udp.rt" "descriptor_impls!(UdpSocket, Socket);`n`n" ''
+    Edit-Text "$Std/net/show.rt" 'fields.field("fd", &socket.0.descriptor)' 'fields.field("socket", &socket.handle())'
+    foreach ($type in 'TcpStream','&TcpStream') {
+        $end = "`n    }`n}`n`nimpl Write for $type {"
+        Edit-Text "$Std/net/tcp.rt" "io::described(io::read_vectored(self.0.0.descriptor, buffers))$end" "self.0.read_vectored(buffers)$end"
+    }
+
+    # On Windows, that option lets two programs have one port. Linux has it for a port whose connections
+    # are still closing, which is free here without it.
+    Edit-Text "$Std/net/tcp.rt" "        socket.reuse_address()?;`n" ''
+    Edit-Text "$Std/net/tcp.rt" 'Linux picks the port' 'Windows picks the port'
+    Edit-Text "$Std/net/udp.rt" 'Linux picks the port' 'Windows picks the port'
+    Edit-Text "$Std/net/udp.rt" 'Linux picks the interface if its address' 'Windows picks the interface if its address'
+    Edit-Text "$Std/net/udp.rt" 'Linux picks the interface if its index' 'Windows picks the interface if its index'
+    Edit-Text "$Std/net/udp.rt" 'self.0.connect(encode(address).as_slice())' 'self.0.choose_peer(encode(address).as_slice())'
+    Edit-Text "$Std/net/encoding.rt" "as Linux's" "as Windows's"
+    Edit-Text "$Std/net/socket/address.rt" 'the bytes that Linux takes' 'the bytes that Windows takes'
+    Edit-Text "$Std/net/socket/address.rt" 'Linux may report' 'Windows may report'
+
+    # Names of hosts. net/lookup/system.rt asks Windows.
+    Edit-Text "$Std/net/lookup.rt" "is looked up in ``/etc/hosts``, and then by DNS.`n" "is looked up by Windows.`n`nmod system;`n"
+    Edit-Text "$Std/net/lookup.rt" "use crate::fs;`nuse crate::io::{self, Error, ErrorKind, message};`nuse crate::net::dns::Resolver;`n" "use crate::io::{self, Error, message};`n"
+    Edit-Text "$Std/net/lookup.rt" "vec::{IntoIter, Vec}" "vec::IntoIter"
+    Edit-Text "$Std/net/lookup.rt" @'
+    let mut found = Vec::new();
+    if let Some(ip) = parse::ip(host) {
+        found.push(SocketAddr::new(ip, port));
+    } else {
+        let hosts = read_hosts(host)?;
+        for line in hosts.as_slice().split(|byte| *byte == b'\n') {
+            if let Some(ip) = listed_ip(line, host.as_bytes()) {
+                found.push(SocketAddr::new(ip, port));
+            }
+        }
+    }
+
+    if found.is_empty() {
+        if is_localhost(host) {
+            found.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        } else {
+            found.extend(Resolver::of_system()?.look_up(host)?.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        }
+    }
+    Ok(found.into_iter())
+}
+
+/// The file is in no particular encoding, and a missing one lists no name. `localhost` needs no right to read it.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn read_hosts(host: &str) -> io::Result<Vec<u8>> {
+    match fs::read("/etc/hosts") {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied && is_localhost(host) => Ok(Vec::new()),
+        answer => answer,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn is_localhost(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+}
+
+/// A line of `/etc/hosts` is an address, its names, and perhaps a comment.
+#[partial]
+#[never_panics]
+fn listed_ip(line: &[u8], host: &[u8]) -> Option<IpAddr> {
+    let entry = line.split(|byte| *byte == b'#').next()?;
+    let mut words = entry.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    let ip = words.next()?;
+    for name in words {
+        if name.eq_ignore_ascii_case(host) {
+            return parse::ip(core::str::from_utf8(ip).ok()?);
+        }
+    }
+    None
+}
+'@ @'
+    if let Some(ip) = parse::ip(host) {
+        return Ok(crate::vec![SocketAddr::new(ip, port)].into_iter());
+    }
+    Ok(system::look_up(host, port)?.into_iter())
+}
+'@
+
+    # A resolver whose servers the program names. Windows has no file that lists its own.
+    Edit-Text "$Std/net/dns/settings.rt" 'What `/etc/resolv.conf` says.' 'Which servers to ask, and how.'
+    Edit-Text "$Std/net/dns/settings.rt" "use crate::fs;`nuse crate::io::{self, ErrorKind};`n" ''
+    Edit-Text "$Std/net/dns/settings.rt" @'
+    /// A missing file leaves the defaults.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn of_system() -> io::Result<Resolver> {
+        match fs::read("/etc/resolv.conf") {
+            Ok(text) => Ok(Resolver::parse(text.as_slice())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Resolver::parse(&[])),
+            Err(error) => Err(error),
+        }
+    }
+'@ ''
+    Edit-Text "$Std/net/dns/settings.rt" 'It skips a line that it doesn''t know.' 'It takes the text of Linux''s `/etc/resolv.conf`, and skips a line that it doesn''t know.'
+    Edit-Text "$Std/net/dns/exchange.rt" "use crate::os::fd::checked;`nuse crate::os::linux;`n" "use crate::os::windows::error_of;`nuse os::windows::process;`n"
+    Edit-Text "$Std/net/dns/exchange.rt" 'NO_SUCH_FAMILY: i32 = 97' 'NO_SUCH_FAMILY: i32 = 10047'
+    Edit-Text "$Std/net/dns/exchange.rt" 'NO_SUCH_ADDRESS: i32 = 99' 'NO_SUCH_ADDRESS: i32 = 10049'
+    Edit-Text "$Std/net/dns/exchange.rt" 'Linux picks the port' 'Windows picks the port'
+    Edit-Text "$Std/net/dns/exchange.rt" @'
+    loop {
+        match checked(linux::getrandom(&mut bytes, 0)) {
+            Ok(4) => return Ok(bytes),
+            Ok(_) => {}
+            Err(error) => error.unless_interrupted()?,
+        }
+    }
+'@ @'
+    process::random(&mut bytes).map_err(error_of)?;
+    Ok(bytes)
+'@
 }

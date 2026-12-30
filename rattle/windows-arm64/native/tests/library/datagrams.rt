@@ -1,0 +1,104 @@
+//= uses WS2_32.dll
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+fn assert_fails<T>(what: &str, outcome: io::Result<T>, code: i32, kind: ErrorKind) {
+    match outcome {
+        Ok(_) => panic!("{what} should fail"),
+        Err(error) => {
+            if error.raw_os_error() != Some(code) || error.kind() != kind { panic!("{what} gives {error:?}"); }
+        }
+    }
+}
+
+fn bound(host: &str) -> (UdpSocket, SocketAddr) {
+    let socket = UdpSocket::bind((host, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
+}
+
+/// A port that nobody has.
+fn free() -> SocketAddr { bound("127.0.0.1").1 }
+
+fn sends_and_receives(host: &str) {
+    let ((sender, from), (receiver, to)) = (bound(host), bound(host));
+    let mut buffer = [0u8; 8];
+    assert!(sender.send_to(b"abc", to).unwrap() == 3);
+    assert!(receiver.recv_from(&mut buffer).unwrap() == (3, from) && &buffer[..3] == b"abc");
+
+    assert!(sender.send(b"x").is_err());
+    assert_fails("the peer of none", sender.peer_addr(), 10057, ErrorKind::NotConnected);
+    sender.connect(to).unwrap();
+    assert!(sender.peer_addr().unwrap() == to);
+    assert!(sender.send(b"hi").unwrap() == 2 && receiver.recv(&mut buffer).unwrap() == 2);
+}
+
+/// Windows says that one is too long, and Linux only leaves out its end.
+fn cuts_short() {
+    let ((sender, from), (receiver, to)) = (bound("127.0.0.1"), bound("127.0.0.1"));
+    let mut buffer = [0u8; 4];
+    for _ in 0..2 { sender.send_to(b"abcdef", to).unwrap(); }
+    assert!(receiver.peek(&mut buffer).unwrap() == 4 && &buffer == b"abcd");
+    assert!(receiver.peek_from(&mut buffer[..2]).unwrap() == (2, from));
+    assert!(receiver.recv_from(&mut buffer).unwrap() == (4, from));
+    assert!(receiver.recv(&mut buffer[..1]).unwrap() == 1);
+    receiver.set_nonblocking(true).unwrap();
+    assert_fails("receiving at once", receiver.recv(&mut buffer), 10035, ErrorKind::WouldBlock);
+}
+
+fn passes_empty_ones() {
+    let ((sender, from), (receiver, to)) = (bound("127.0.0.1"), bound("127.0.0.1"));
+    assert!(sender.send_to(&[], to).unwrap() == 0);
+    assert!(receiver.recv_from(&mut [0; 4]).unwrap() == (0, from));
+    sender.send_to(&[7], to).unwrap();
+    sender.send_to(&[8], to).unwrap();
+    // One is used up by an empty buffer.
+    assert!(receiver.recv(&mut []).unwrap() == 0);
+    let mut buffer = [0u8; 4];
+    assert!(receiver.recv(&mut buffer).unwrap() == 1 && buffer[0] == 8);
+}
+
+/// Otherwise any client that is gone could stop a server.
+fn hears_nothing_of_a_lost_one() {
+    let ((server, to), (client, _)) = (bound("127.0.0.1"), bound("127.0.0.1"));
+    server.send_to(b"lost", free()).unwrap();
+    client.send_to(b"next", to).unwrap();
+    assert!(server.recv(&mut [0; 8]).unwrap() == 4);
+    let copy = server.try_clone().unwrap();
+    copy.send_to(b"lost", free()).unwrap();
+    client.send_to(b"later", to).unwrap();
+    assert!(copy.recv(&mut [0; 8]).unwrap() == 5);
+}
+
+fn hears_that_its_peer_is_gone() {
+    let (socket, _) = bound("127.0.0.1");
+    socket.connect(free()).unwrap();
+    socket.send(b"lost").unwrap();
+    let start = Instant::now();
+    assert_fails("a peer that is gone", socket.recv(&mut [0; 8]), 10054, ErrorKind::ConnectionReset);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+fn copies() {
+    let ((sender, _), (receiver, to)) = (bound("127.0.0.1"), bound("127.0.0.1"));
+    let copy = receiver.try_clone().unwrap();
+    drop(receiver);
+    sender.send_to(b"abc", to).unwrap();
+    assert!(copy.recv(&mut [0; 8]).unwrap() == 3);
+    let text = format!("{copy:?}");
+    assert!(text.starts_with(&format!("UdpSocket {{ addr: {to}, socket: ")));
+}
+
+fn main() {
+    for host in ["127.0.0.1", "::1"] { sends_and_receives(host); }
+    cuts_short();
+    passes_empty_ones();
+    hears_nothing_of_a_lost_one();
+    hears_that_its_peer_is_gone();
+    copies();
+    println!("ok");
+}

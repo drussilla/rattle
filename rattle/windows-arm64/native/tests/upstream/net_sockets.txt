@@ -1,0 +1,36 @@
+127.0.0.1 again: Some(Os { code: 10048, kind: AddrInUse, message: "address in use" })
+no client: Some(Os { code: 10035, kind: WouldBlock, message: "operation would block" })
+through an iterator: [114, 97, 119]
+no server: Some(Os { code: 10061, kind: ConnectionRefused, message: "connection refused" })
+no time: Some(Error { kind: InvalidInput, message: "cannot set a 0 duration timeout" })
+addresses: true true
+peek: Ok(3) [108, 105, 110]
+line 1
+line 2
+shut down: Err(Os { code: 10058, kind: BrokenPipe, message: "broken pipe" }) Ok(0)
+options: Ok(true) Ok(None) Ok(Some(3s))
+timed out: Err(Os { code: 10060, kind: TimedOut, message: "timed out" }) true
+from a clone
+no peer: Err(Os { code: 10057, kind: NotConnected, message: "not connected" }) Err(Os { code: 10057, kind: NotConnected, message: "not connected" })
+cut short: true true [97, 98, 99, 100]
+nothing left: Err(Os { code: 10035, kind: WouldBlock, message: "operation would block" })
+connected: Ok(2) Ok(2) Ok(true)
+::1 again: Some(Os { code: 10048, kind: AddrInUse, message: "address in use" })
+no client: Some(Os { code: 10035, kind: WouldBlock, message: "operation would block" })
+through an iterator: [114, 97, 119]
+no server: Some(Os { code: 10061, kind: ConnectionRefused, message: "connection refused" })
+no time: Some(Error { kind: InvalidInput, message: "cannot set a 0 duration timeout" })
+addresses: true true
+peek: Ok(3) [108, 105, 110]
+line 1
+line 2
+shut down: Err(Os { code: 10058, kind: BrokenPipe, message: "broken pipe" }) Ok(0)
+options: Ok(true) Ok(None) Ok(Some(3s))
+timed out: Err(Os { code: 10060, kind: TimedOut, message: "timed out" }) true
+from a clone
+no peer: Err(Os { code: 10057, kind: NotConnected, message: "not connected" }) Err(Os { code: 10057, kind: NotConnected, message: "not connected" })
+cut short: true true [97, 98, 99, 100]
+nothing left: Err(Os { code: 10035, kind: WouldBlock, message: "operation would block" })
+connected: Ok(2) Ok(2) Ok(true)
+no port: Some(Error { kind: InvalidInput, message: "invalid socket address" })
+no address: Some(Error { kind: InvalidInput, message: "could not resolve to any addresses" })

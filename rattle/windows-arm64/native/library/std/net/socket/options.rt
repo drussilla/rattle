@@ -1,0 +1,214 @@
+//! A socket's options, by Windows's numbers.
+
+use core::time::Duration;
+use os::windows::socket as native;
+use crate::io::{self, Error};
+use crate::net::socket::{Socket, told, zero_timeout};
+
+const SOL_SOCKET: u32 = 0xffff;
+const SO_BROADCAST: u32 = 0x20;
+const SO_SNDTIMEO: u32 = 0x1005;
+const SO_RCVTIMEO: u32 = 0x1006;
+const SO_ERROR: u32 = 0x1007;
+
+const SOL_TCP: u32 = 6;
+const TCP_NODELAY: u32 = 1;
+
+const SOL_IP: u32 = 0;
+const IP_TTL: u32 = 4;
+const IP_MULTICAST_TTL: u32 = 10;
+const IP_MULTICAST_LOOP: u32 = 11;
+const IP_ADD_MEMBERSHIP: u32 = 12;
+const IP_DROP_MEMBERSHIP: u32 = 13;
+
+const SOL_IPV6: u32 = 41;
+const IPV6_MULTICAST_LOOP: u32 = 11;
+const IPV6_ADD_MEMBERSHIP: u32 = 12;
+const IPV6_DROP_MEMBERSHIP: u32 = 13;
+
+impl Socket {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn number(&self, level: u32, name: u32) -> io::Result<u32> {
+        told(native::option(self.handle, level, name))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn set_number(&self, level: u32, name: u32, value: u32) -> io::Result<()> {
+        told(native::set_option(self.handle, level, name, &value.to_le_bytes()))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_nonblocking(&self, is_on: bool) -> io::Result<()> {
+        told(native::set_nonblocking(self.handle, is_on))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn nodelay(&self) -> io::Result<bool> {
+        Ok(self.number(SOL_TCP, TCP_NODELAY)? != 0)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_nodelay(&self, is_on: bool) -> io::Result<()> {
+        self.set_number(SOL_TCP, TCP_NODELAY, is_on as u32)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn broadcast(&self) -> io::Result<bool> {
+        Ok(self.number(SOL_SOCKET, SO_BROADCAST)? != 0)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_broadcast(&self, is_on: bool) -> io::Result<()> {
+        self.set_number(SOL_SOCKET, SO_BROADCAST, is_on as u32)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(decode_timeout(self.number(SOL_SOCKET, SO_RCVTIMEO)?))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_number(SOL_SOCKET, SO_RCVTIMEO, encode_timeout(timeout)?)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(decode_timeout(self.number(SOL_SOCKET, SO_SNDTIMEO)?))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_number(SOL_SOCKET, SO_SNDTIMEO, encode_timeout(timeout)?)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn ttl(&self) -> io::Result<u32> {
+        self.number(SOL_IP, IP_TTL)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        self.set_number(SOL_IP, IP_TTL, ttl)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn multicast_ttl_v4(&self) -> io::Result<u32> {
+        self.number(SOL_IP, IP_MULTICAST_TTL)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_multicast_ttl_v4(&self, ttl: u32) -> io::Result<()> {
+        self.set_number(SOL_IP, IP_MULTICAST_TTL, ttl)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn multicast_loop_v4(&self) -> io::Result<bool> {
+        Ok(self.number(SOL_IP, IP_MULTICAST_LOOP)? != 0)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_multicast_loop_v4(&self, is_on: bool) -> io::Result<()> {
+        self.set_number(SOL_IP, IP_MULTICAST_LOOP, is_on as u32)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn multicast_loop_v6(&self) -> io::Result<bool> {
+        Ok(self.number(SOL_IPV6, IPV6_MULTICAST_LOOP)? != 0)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn set_multicast_loop_v6(&self, is_on: bool) -> io::Result<()> {
+        self.set_number(SOL_IPV6, IPV6_MULTICAST_LOOP, is_on as u32)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn join_v4(&self, membership: [u8; 8]) -> io::Result<()> {
+        told(native::set_option(self.handle, SOL_IP, IP_ADD_MEMBERSHIP, &membership))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn leave_v4(&self, membership: [u8; 8]) -> io::Result<()> {
+        told(native::set_option(self.handle, SOL_IP, IP_DROP_MEMBERSHIP, &membership))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn join_v6(&self, membership: [u8; 20]) -> io::Result<()> {
+        told(native::set_option(self.handle, SOL_IPV6, IPV6_ADD_MEMBERSHIP, &membership))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn leave_v6(&self, membership: [u8; 20]) -> io::Result<()> {
+        told(native::set_option(self.handle, SOL_IPV6, IPV6_DROP_MEMBERSHIP, &membership))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn take_error(&self) -> io::Result<Option<Error>> {
+        match self.number(SOL_SOCKET, SO_ERROR)? {
+            0 => Ok(None),
+            code => Ok(Some(Error::from_raw_os_error(code.cast_signed()))),
+        }
+    }
+}
+
+/// Whole milliseconds, rounded up. Windows takes 0 to mean no timeout, and `u32::MAX` too.
+fn encode_timeout(timeout: Option<Duration>) -> io::Result<u32> {
+    let Some(timeout) = timeout else { return Ok(0) };
+    if timeout.is_zero() {
+        return Err(zero_timeout());
+    }
+    let millis = timeout.as_nanos().div_ceil(1_000_000);
+    Ok(if millis < 0xffff_fffe { millis as u32 } else { 0xffff_fffe })
+}
+
+fn decode_timeout(millis: u32) -> Option<Duration> {
+    if millis == 0 { None } else { Some(Duration::from_millis(millis as u64)) }
+}

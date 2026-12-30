@@ -1,10 +1,11 @@
 #requires -Version 7.4
 # Build and run the programs in native/tests/library, one for each area of the
 # Windows library. Each runs in an empty folder and has to print `ok` and return 0.
-# A first line `//= exit N` changes the code, NAME.txt has another output, and
-# NAME.err a text that the error output has to contain. Those in native/tests/refused
-# can't be built, and name what the build has to say. Nothing may need another DLL than
-# Windows's own.
+# A first line `//= exit N` changes the code, and `//= uses DLL` says which other library of
+# Windows it needs. NAME.txt has another output, and NAME.err a text that the error output
+# has to contain. Those in native/tests/refused can't be built, and name what the build has
+# to say. native/tests/upstream/Programs.ps1 lists programs of upstream's that run too.
+# Nothing may need another DLL than Windows's own.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
@@ -19,8 +20,11 @@ $making = @{ Compiler = $Compiler; BackEnd = $BackEnd }
 $sources = "$PSScriptRoot/native/tests/library"
 $refused = "$PSScriptRoot/native/tests/refused"
 $root = "$PSScriptRoot/build/native/library-tests"
+. "$PSScriptRoot/stage0/BootstrapSources.ps1"
+$upstream = & "$PSScriptRoot/native/tests/upstream/Programs.ps1"
 $programs = @(Get-ChildItem "$sources/*.rt", "$refused/*.rt" | Where-Object { !$Only -or $_.BaseName -in $Only } | Sort-Object Name)
-if ($Only | Where-Object { $_ -notin $programs.BaseName }) { throw "There is no test for each of $Only." }
+$copies = @($upstream.Keys | Where-Object { !$Only -or $_ -in $Only } | Sort-Object)
+if ($Only | Where-Object { $_ -notin @($programs | ForEach-Object BaseName) + $copies }) { throw "There is no test for each of $Only." }
 
 # Run a program and return what it printed, its errors and its code.
 function Invoke-Program([string]$Path, [string]$Arguments, [string]$Folder, [hashtable]$Variables = @{}, [byte[]]$Data = @()) {
@@ -201,11 +205,13 @@ function Read-Imports([string]$Path) {
     }
 }
 
-# A program needs only Windows.
-function Assert-Imports([string]$Path) {
+# A program needs only Windows, and Also if it is given.
+function Assert-Imports([string]$Path, [string[]]$Also = @()) {
     $names = @(Read-Imports $Path)
     if (!$names) { throw "$Path has no imports." }
-    $other = $names | Where-Object { $_ -notin 'KERNEL32.dll','ntdll.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll' }
+    if ($Also | Where-Object { $_ -notin $names }) { throw "$Path doesn't need $Also." }
+    $usual = 'KERNEL32.dll','ntdll.dll','bcrypt.dll','api-ms-win-core-synch-l1-2-0.dll'
+    $other = $names | Where-Object { $_ -notin $usual -and $_ -notin $Also }
     if ($other) { throw "$Path needs $($other -join ', ')." }
 }
 
@@ -215,14 +221,16 @@ function Test-Program([IO.FileInfo]$File) {
     try {
         $built = & "$PSScriptRoot/BuildNative.ps1" $File.FullName @making -Directory "$root/$name" -InformationVariable said 6>$null
     } catch { throw "$_`n$($said -join "`n")" }
-    Assert-Imports $built.Executable
+    $first = [IO.File]::ReadAllLines($File.FullName)[0]
+    Assert-Imports $built.Executable @(if ($first -cmatch '^//= uses (\S+)$') { $Matches[1] })
     $work = "$root/$name/work"
     # A failed test may have left names that need this kind of path, such as `nul`.
     if (Test-Path -LiteralPath $work) { cmd /c rd /s /q "\\?\$([IO.Path]::GetFullPath($work))" }
     if (Test-Path -LiteralPath $work) { throw "$work can't be removed." }
     [void][IO.Directory]::CreateDirectory($work)
-    $code = if ([IO.File]::ReadAllLines($File.FullName)[0] -cmatch '^//= exit (\d+)$') { [int]$Matches[1] } else { 0 }
-    $wanted = if (Test-Path "$sources/$name.txt") { [IO.File]::ReadAllText("$sources/$name.txt").Replace("`r`n","`n") } else { "ok`n" }
+    $code = if ($first -cmatch '^//= exit (\d+)$') { [int]$Matches[1] } else { 0 }
+    $beside = "$($File.DirectoryName)/$name"
+    $wanted = if (Test-Path "$beside.txt") { [IO.File]::ReadAllText("$beside.txt").Replace("`r`n","`n") } else { "ok`n" }
     if ($special.Contains($name)) {
         & $special[$name] $built.Executable $work
         return
@@ -230,8 +238,8 @@ function Test-Program([IO.FileInfo]$File) {
     $got = Invoke-Program $built.Executable '' $work
     Assert-Equal "The code of $name" "$code`n" "$($got.Code)`n$(if ($got.Code -ne $code) { $got.Output + $got.Errors })"
     Assert-Equal "The output of $name" $wanted $got.Output
-    if (Test-Path "$sources/$name.err") {
-        $part = [IO.File]::ReadAllText("$sources/$name.err").Trim()
+    if (Test-Path "$beside.err") {
+        $part = [IO.File]::ReadAllText("$beside.err").Trim()
         if (!$got.Errors.Contains($part)) { throw "The errors of $name should have:`n$part`nbut are:`n$($got.Errors)" }
     }
 }
@@ -249,6 +257,22 @@ function Test-Refused([IO.FileInfo]$File) {
     }
 }
 
+# Makes the changed copy of one of upstream's programs.
+function Copy-Upstream([string]$Name) {
+    $it = $upstream[$Name]
+    $folder = [IO.Directory]::CreateDirectory("$root/upstream/$Name").FullName
+    $path = "$folder/$Name.rt"
+    foreach ($source in $it.Sources) {
+        $to = if ($source -ceq $it.Sources[0]) { $path } else { "$folder/$(Split-Path $source -Leaf)" }
+        Copy-Item -LiteralPath "$PSScriptRoot/../$source" $to
+    }
+    if ($it.ContainsKey('Edit')) { & $it.Edit $path }
+    if (!$it.ContainsKey('HasNoSockets')) { [IO.File]::WriteAllText($path, "//= uses WS2_32.dll`n" + [IO.File]::ReadAllText($path)) }
+    $output = if ($it.ContainsKey('Output')) { "$PSScriptRoot/../$($it.Output)" } else { "$PSScriptRoot/native/tests/upstream/$Name.txt" }
+    Copy-Item -LiteralPath $output "$folder/$Name.txt"
+    Get-Item -LiteralPath $path
+}
+
 $failed = @()
 if (!$Only) { Assert-Imports $Compiler }
 foreach ($file in $programs) {
@@ -258,5 +282,9 @@ foreach ($file in $programs) {
     }
     catch { $failed += $file.BaseName; Write-Host "$($file.BaseName) FAILED. $_" }
 }
+foreach ($name in $copies) {
+    try { Test-Program (Copy-Upstream $name); Write-Host "$name passed." }
+    catch { $failed += $name; Write-Host "$name FAILED. $_" }
+}
 if ($failed) { throw "Failed: $($failed -join ', ')." }
-Write-Host "Library tests passed: $($programs.Count)."
+Write-Host "Library tests passed: $($programs.Count + $copies.Count)."

@@ -1,0 +1,227 @@
+//= uses WS2_32.dll
+#![dialect(Rust)]
+
+use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn assert_fails<T>(what: &str, outcome: io::Result<T>, code: i32, kind: ErrorKind) {
+    match outcome {
+        Ok(_) => panic!("{what} should fail"),
+        Err(error) => {
+            if error.raw_os_error() != Some(code) || error.kind() != kind { panic!("{what} gives {error:?}"); }
+        }
+    }
+}
+
+/// A client and its server.
+fn connected(host: &str) -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind((host, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, peer) = listener.accept().unwrap();
+    assert!(peer == client.local_addr().unwrap() && server.peer_addr().unwrap() == peer);
+    assert!(client.peer_addr().unwrap() == server.local_addr().unwrap());
+    (client, server)
+}
+
+fn talks(host: &str) {
+    let (mut client, mut server) = connected(host);
+    writeln!(client, "line {}", 1).unwrap();
+    (&client).write_all(b"line 2\n").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+
+    let mut buffer = [0u8; 3];
+    assert!(server.peek(&mut buffer).unwrap() == 3 && &buffer == b"lin");
+    let lines: Vec<String> = BufReader::new(&server).lines().map(|line| line.unwrap()).collect();
+    assert!(lines == ["line 1", "line 2"]);
+    assert!(server.read(&mut buffer).unwrap() == 0);
+    assert_fails("writing after a shutdown", client.write(b"x"), 10058, ErrorKind::BrokenPipe);
+
+    server.write_all(b"answer").unwrap();
+    drop(server);
+    let mut text = String::new();
+    client.read_to_string(&mut text).unwrap();
+    assert!(text == "answer");
+
+    let (client, _server) = connected(host);
+    client.shutdown(Shutdown::Read).unwrap();
+    assert!((&client).read(&mut buffer).unwrap() == 0);
+}
+
+/// Windows takes a connection apart by another call than a file.
+fn copies() {
+    let (mut client, server) = connected("127.0.0.1");
+    let mut copy = server.try_clone().unwrap();
+    drop(server);
+    copy.write_all(b"from a copy").unwrap();
+    drop(copy);
+    let mut text = String::new();
+    client.read_to_string(&mut text).unwrap();
+    assert!(text == "from a copy");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = listener.try_clone().unwrap();
+    drop(listener);
+    let _client = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+    other.accept().unwrap();
+}
+
+fn moves_many_bytes() {
+    const SIZE: usize = 4 << 20;
+    let (mut client, mut server) = connected("127.0.0.1");
+    let sending = thread::spawn(move || {
+        let bytes: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        client.write_all(&bytes).unwrap();
+    });
+    let mut bytes = Vec::new();
+    assert!(server.read_to_end(&mut bytes).unwrap() == SIZE);
+    sending.join().unwrap();
+    assert!(bytes.len() == SIZE && (0..SIZE).all(|i| bytes[i] == (i % 251) as u8));
+}
+
+fn talks_both_ways_at_once() {
+    let (client, server) = connected("127.0.0.1");
+    thread::scope(|scope| {
+        scope.spawn(|| (&client).read_exact(&mut [0u8; 5]).unwrap());
+        thread::sleep(Duration::from_millis(50));
+        (&client).write_all(b"while another thread reads").unwrap();
+        let mut buffer = [0u8; 26];
+        (&server).read_exact(&mut buffer).unwrap();
+        (&server).write_all(b"5byte").unwrap();
+    });
+}
+
+/// It may take fewer than there are, but some.
+fn gathers_and_scatters() {
+    let (mut client, mut server) = connected("127.0.0.1");
+    let bytes: Vec<u8> = (0..100).collect();
+    // The first 70 are empty.
+    let mut buffers: Vec<IoSlice<'_>> = (0..70).map(|_| IoSlice::new(&[])).collect();
+    for i in 0..100 { buffers.push(IoSlice::new(&bytes[i..i + 1])); }
+    let sent = client.write_vectored(&buffers).unwrap();
+    assert!(sent > 0 && sent <= 100);
+    assert!(client.write_vectored(&[]).unwrap() == 0);
+    assert!(client.write_vectored(&buffers[..70]).unwrap() == 0);
+    client.shutdown(Shutdown::Write).unwrap();
+
+    let mut received = Vec::new();
+    loop {
+        let (mut one, mut none, mut three) = ([0u8; 1], [0u8; 0], [0u8; 3]);
+        let count = server
+            .read_vectored(&mut [IoSliceMut::new(&mut one), IoSliceMut::new(&mut none), IoSliceMut::new(&mut three)])
+            .unwrap();
+        if count == 0 { break; }
+        received.extend_from_slice(&[one[0], three[0], three[1], three[2]][..count]);
+    }
+    assert!(received == bytes[..sent]);
+}
+
+fn waits_only_so_long() {
+    let (mut client, server) = connected("127.0.0.1");
+    client.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+    let start = Instant::now();
+    assert_fails("reading nothing", client.read(&mut [0; 3]), 10060, ErrorKind::TimedOut);
+    assert!(start.elapsed() >= Duration::from_millis(30) && start.elapsed() < Duration::from_secs(5));
+
+    client.set_nonblocking(true).unwrap();
+    assert_fails("reading at once", client.read(&mut [0; 3]), 10035, ErrorKind::WouldBlock);
+    client.set_nonblocking(false).unwrap();
+    client.set_read_timeout(None).unwrap();
+    (&server).write_all(b"now").unwrap();
+    client.read_exact(&mut [0; 3]).unwrap();
+}
+
+fn accepts_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_fails("accepting nobody", listener.accept(), 10035, ErrorKind::WouldBlock);
+
+    let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(10)).unwrap();
+    let mut server = loop {
+        match listener.accept() {
+            Ok((server, _)) => break server,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+            Err(error) => panic!("{error:?}"),
+        }
+    };
+    // The connection waits, though its listener doesn't. So does one that took a timeout to make.
+    let answering = thread::spawn(move || {
+        let mut buffer = [0u8; 1];
+        server.read_exact(&mut buffer).unwrap();
+        server.write_all(&buffer).unwrap();
+    });
+    thread::sleep(Duration::from_millis(50));
+    client.write_all(b"x").unwrap();
+    client.read_exact(&mut [0; 1]).unwrap();
+    answering.join().unwrap();
+}
+
+fn reports_failures() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    assert_fails("a port in use", TcpListener::bind(address), 10048, ErrorKind::AddrInUse);
+    let elsewhere = TcpListener::bind("192.0.2.1:0");
+    assert_fails("another's address", elsewhere, 10049, ErrorKind::AddrNotAvailable);
+    drop(listener);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_fails("nobody there", TcpStream::connect(address), 10061, ErrorKind::ConnectionRefused);
+        });
+        scope.spawn(|| {
+            let outcome = TcpStream::connect_timeout(&address, Duration::from_secs(10));
+            assert_fails("nobody there in time", outcome, 10061, ErrorKind::ConnectionRefused);
+        });
+    });
+    let start = Instant::now();
+    let error = TcpStream::connect_timeout(&address, Duration::from_millis(100)).err().unwrap();
+    assert!(error.kind() == ErrorKind::TimedOut && start.elapsed() < Duration::from_millis(1500));
+    let error = TcpStream::connect_timeout(&address, Duration::ZERO).err().unwrap();
+    assert!(error.kind() == ErrorKind::InvalidInput && error.raw_os_error().is_none());
+    assert!(format!("{}", io::Error::from_raw_os_error(10061)) == "connection refused (os error 10061)");
+}
+
+/// Closing with something unread cuts the connection.
+fn survives_a_client_that_is_gone() {
+    let (client, mut server) = connected("127.0.0.1");
+    server.write_all(b"unread").unwrap();
+    client.peek(&mut [0; 1]).unwrap();
+    drop(client);
+    assert_fails("reading from nobody", server.read(&mut [0; 1]), 10054, ErrorKind::ConnectionReset);
+}
+
+/// A port whose connections just ended is free at once.
+fn binds_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    drop(server);
+    assert!(client.read(&mut [0; 1]).unwrap() == 0);
+    drop(client);
+    drop(listener);
+    TcpListener::bind(address).unwrap();
+}
+
+fn shows_itself() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let text = format!("{listener:?}");
+    let start = format!("TcpListener {{ addr: {}, socket: ", listener.local_addr().unwrap());
+    assert!(text.starts_with(&start) && text.ends_with(" }"));
+}
+
+fn main() {
+    for host in ["127.0.0.1", "::1"] { talks(host); }
+    copies();
+    moves_many_bytes();
+    talks_both_ways_at_once();
+    gathers_and_scatters();
+    waits_only_so_long();
+    accepts_at_once();
+    reports_failures();
+    survives_a_client_that_is_gone();
+    binds_again();
+    shows_itself();
+    println!("ok");
+}
