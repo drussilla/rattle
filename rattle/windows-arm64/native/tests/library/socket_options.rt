@@ -60,6 +60,14 @@ fn keeps_switches() {
     socket.set_multicast_ttl_v4(40).unwrap();
     assert!(socket.ttl().unwrap() == 30 && socket.multicast_ttl_v4().unwrap() == 40);
     assert!(socket.set_ttl(256).is_err());
+
+    // Windows has another option for IPv6.
+    let socket = UdpSocket::bind("[::1]:0").unwrap();
+    socket.set_ttl(50).unwrap();
+    assert!(socket.ttl().unwrap() == 50 && socket.set_ttl(256).is_err());
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    listener.set_ttl(60).unwrap();
+    assert!(listener.ttl().unwrap() == 60);
 }
 
 /// The loopback's index is 1.

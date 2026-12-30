@@ -32,7 +32,8 @@ are deleted.
 - **Proofs.** The library's contracts about files and I/O describe Linux's
   calls, and the quick generator's describe x86-64. Neither covers what replaces
   them, and `rattle-build` doesn't check contracts.
-- What `linux.c` lacked: sockets, signals, pipes and owners of files.
+- What `linux.c` lacked: sockets, signals, pipes and owners of files. Sockets came later. See
+  [Design-Network.md](Design-Network.md).
 - What the quick generator declines and neither the compiler nor its library
   uses. See [What it compiles](#what-it-compiles).
 - The optimizing generator, debug information and unwind tables. The full command

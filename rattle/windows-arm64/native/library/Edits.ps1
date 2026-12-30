@@ -388,7 +388,11 @@ fn listed_home(line: &[u8], user: u32) -> Option<&[u8]> {
 
 # Sockets. net/socket.rt has what calls Windows.
 function Edit-Network([string]$Std) {
-    # Windows closes and copies a socket by other calls than a file, so none is a descriptor.
+    # Windows closes a socket by another call than a file, so none is a descriptor.
+    foreach ($it in @(@('tcp','TcpStream'), @('tcp','TcpListener'), @('udp','UdpSocket'))) {
+        $head = "    #[partial]`n    #[never_panics]`n    #[unconfined]`n    pub fn try_clone(&self) -> io::Result<$($it[1])> {"
+        Edit-Text "$Std/net/$($it[0]).rt" "    /// Another descriptor for the same socket.`n$head" "    /// Another owner of the same socket.`n$head"
+    }
     Edit-Text "$Std/net/tcp.rt" @'
 use crate::os::fd::{
     AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd, descriptor_impls,
@@ -398,6 +402,7 @@ use crate::os::fd::{
     Edit-Text "$Std/net/tcp.rt" "descriptor_impls!(TcpListener, Socket);`n`n" ''
     Edit-Text "$Std/net/udp.rt" "use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd, descriptor_impls};`n" ''
     Edit-Text "$Std/net/udp.rt" "descriptor_impls!(UdpSocket, Socket);`n`n" ''
+    Edit-Text "$Std/net/show.rt" 'whichever addresses Linux gives' 'whichever addresses Windows gives'
     Edit-Text "$Std/net/show.rt" 'fields.field("fd", &socket.0.descriptor)' 'fields.field("socket", &socket.handle())'
     foreach ($type in 'TcpStream','&TcpStream') {
         $end = "`n    }`n}`n`nimpl Write for $type {"

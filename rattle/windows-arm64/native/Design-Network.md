@@ -16,8 +16,8 @@ build and run here: `TcpStream`, `TcpListener`, `UdpSocket`, their options, and 
 ## Not goals
 
 - **Unix sockets**, and so `std::os::unix` and `std::os::linux::net`. A use of them stops the build.
-- **A socket as a descriptor** (`AsFd`, `into_raw_fd` and the like). Windows closes and duplicates a
-  socket by other calls than a file, so an `OwnedFd` can't hold one. A use of them stops the build.
+- **A socket as a descriptor** (`AsFd`, `into_raw_fd` and the like). Windows closes a socket by another
+  call than a file, so an `OwnedFd` can't hold one. A use of them stops the build.
 - **Contracts and proofs** for the files that replace upstream's, as for files and folders.
 - **`Resolver::of_system`**, which reads `/etc/resolv.conf`. A `Resolver` with servers that the program
   names works.
@@ -44,10 +44,11 @@ build and run here: `TcpStream`, `TcpListener`, `UdpSocket`, their options, and 
 
 | | Approach | Trade-off |
 |---|---|---|
-| **1** | **A type of its own** | **Closed and copied as Windows wants. No conversion to a descriptor** |
+| **1** | **A type of its own** | **Closed as Windows wants. No conversion to a descriptor** |
 | 2 | An `OwnedFd` that knows which kind it holds | The conversions work, but every close and copy of a file has to ask Windows what it is |
 
-1 was picked.
+1 was picked. What `try_clone` gives shares the handle, which the last owner closes. A second handle from
+Windows has timeouts and a peer of its own, and on Linux both are one socket's.
 
 ## The parts
 
@@ -71,21 +72,26 @@ codes and does.
 
 | Case | What a program gets here |
 |---|---|
-| Error numbers | Windows's, such as 10061, with the kind that Linux's has |
+| Error numbers | Windows's, such as 10061, with the usual kind for each. Sometimes Windows gives another reason: `ConnectionReset` for a connected UDP peer that is gone, where Linux has `ConnectionRefused`, and `ConnectionReset` or `ConnectionAborted` for writing to a closed connection, where Linux has `BrokenPipe` |
 | A read that times out | `TimedOut`. Linux gives `WouldBlock` |
 | Writing after `shutdown(Write)` | `BrokenPipe`, as on Linux |
 | A datagram that is too long for the buffer | It is cut short, as on Linux. Windows reports 10040, with the buffer filled |
 | Datagrams to a port that nobody has | An unconnected socket hears nothing of it, and a connected one gets an error, as on Linux. Windows would tell both |
 | A connection accepted from a nonblocking listener | It blocks, as on Linux. Windows would let it inherit that |
+| Connecting or sending to `0.0.0.0` or `[::]` | It reaches this machine, as on Linux. Windows would refuse it |
+| `set_ttl` for IPv6 | It sets the hops of IPv6. Linux sets the option of IPv4, which such packets don't have |
+| `shutdown(Read)` with data that nobody read yet | The next read may fail with `ConnectionAborted`. Linux still gives the data |
+| A write that times out | Part of it may have been sent, so trying again can repeat some. On Linux, an error means that none was |
+| A program that ends with a stream still open, such as by `process::exit` | Windows cuts the connection, and what the other end hasn't read yet can be lost. Linux still delivers it. Dropping the stream first avoids this |
 | Listening on `[::]` | Only IPv6. Linux usually takes IPv4 too |
-| Binding a port again | No `SO_REUSEADDR`. On Windows it would let two programs have one port, and a port whose connections are closing is free without it |
+| Binding a port again | No `SO_REUSEADDR`. On Windows it would let two programs have one port, and a port whose connections are closing is free without it. Windows does let one program listen on `127.0.0.1` while another has the same port on `0.0.0.0` |
 | Connecting to a port of this machine that nobody has | It takes 2 s, since Windows tries again |
 | Names | IPv4 addresses first, as on Linux |
 
 ## Tests
 
 Each area has a program in `tests/library`, written before its code: `connections`, `datagrams`,
-`sockets_options` and `hosts`. Upstream's own programs run too, from `tests/upstream`: `sockets`,
+`socket_options` and `hosts`. Upstream's own programs run too, from `tests/upstream`: `sockets`,
 `threads`, `options`, `empty`, and `messages` and `server` of `dns`. A copy of each is made with the
 changes that `tests/upstream/Programs.ps1` lists: no Unix sockets or descriptors, and this machine's own
 addresses in place of all.

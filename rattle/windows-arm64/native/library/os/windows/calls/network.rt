@@ -24,15 +24,12 @@ pub fn last_error() -> u32 {
     unsafe { low(raw_last_error()) }
 }
 
-/// Windows's `WSAPROTOCOL_INFOW`, with which a process makes another handle for a socket.
-pub type Description = [u32; 157];
-
 #[system_call = "ws2_32!WSASocketW"]
 unsafe fn raw_socket(
     family: u32,
     kind: u32,
     protocol: u32,
-    description: *const u32,
+    description: usize,
     group: u32,
     flags: u32,
 ) -> isize;
@@ -42,19 +39,7 @@ const FLAGS: u32 = 0x81;
 
 /// The result is a handle, or all ones.
 pub fn socket(family: u32, kind: u32) -> usize {
-    unsafe { address(raw_socket(family, kind, 0, core::ptr::null(), 0, FLAGS)) }
-}
-
-/// As `socket`, for one that there is.
-pub unsafe fn socket_from(description: &Description) -> usize {
-    unsafe { address(raw_socket(u32::MAX, u32::MAX, u32::MAX, description.as_ptr(), 0, FLAGS)) }
-}
-
-#[system_call = "ws2_32!WSADuplicateSocketW"]
-unsafe fn raw_describe(socket: usize, process: u32, out: *mut u32) -> isize;
-
-pub fn describe(socket: usize, process: u32, out: &mut Description) -> bool {
-    unsafe { is_done(raw_describe(socket, process, out.as_mut_ptr())) }
+    unsafe { address(raw_socket(family, kind, 0, 0, 0, FLAGS)) }
 }
 
 #[system_call = "ws2_32!closesocket"]

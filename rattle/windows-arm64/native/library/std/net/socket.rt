@@ -11,6 +11,7 @@ use os::windows::socket::{self as native, Pieces};
 use crate::io::{self, Error, ErrorKind, IoSlice, IoSliceMut, Write, message};
 use crate::net::Shutdown;
 use crate::os::windows::error_of;
+use crate::sync::Arc;
 use crate::time::Instant;
 use crate::vec::Vec;
 
@@ -34,18 +35,30 @@ pub(crate) enum Kind {
     Datagrams,
 }
 
-/// Dropping it closes it. It is no descriptor, since Windows closes a file in another way.
-pub(crate) struct Socket {
-    handle: u32,
-}
+/// Dropping it closes the socket. It is no descriptor, since Windows closes a file in another way.
+struct Handle(u32);
 
-impl Drop for Socket {
+impl Drop for Handle {
     #[partial]
     #[never_panics]
     #[unconfined]
     fn drop(&mut self) {
-        let _ = native::close(self.handle);
+        let _ = native::close(self.0);
     }
+}
+
+/// Its clones share the handle, so what is set on one holds for all, as on Linux. Another handle from Windows would
+/// have its own timeouts and peer.
+pub(crate) struct Socket {
+    shared: Arc<Handle>,
+}
+
+/// A derived drop can't do IO in this crate, so each type that holds a socket writes its own.
+impl Drop for Socket {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
 }
 
 /// What a call gives, as an `io::Result`.
@@ -59,7 +72,11 @@ fn is_no_address(address: &[u8]) -> bool {
 
 impl Socket {
     pub(super) fn handle(&self) -> u32 {
-        self.handle
+        self.shared.0
+    }
+
+    fn owning(handle: u32) -> Socket {
+        Socket { shared: Arc::new(Handle(handle)) }
     }
 
     // ---- Making one
@@ -76,14 +93,14 @@ impl Socket {
             Kind::Stream => native::STREAM,
             Kind::Datagrams => native::DATAGRAMS,
         };
-        Ok(Socket { handle: told(native::open(family, kind))? })
+        Ok(Socket::owning(told(native::open(family, kind))?))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn try_clone(&self) -> io::Result<Socket> {
-        Ok(Socket { handle: told(native::duplicate(self.handle))? })
+        Ok(Socket { shared: self.shared.clone() })
     }
 
     // ---- Connecting
@@ -95,14 +112,14 @@ impl Socket {
         if is_no_address(address) {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
-        told(native::bind(self.handle, address))
+        told(native::bind(self.handle(), address))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn listen(&self, backlog: u32) -> io::Result<()> {
-        told(native::listen(self.handle, backlog))
+        told(native::listen(self.handle(), backlog))
     }
 
     #[partial]
@@ -110,8 +127,8 @@ impl Socket {
     #[unconfined]
     pub(crate) fn accept(&self) -> io::Result<(Socket, RawAddress)> {
         let mut address = [0; ROOM];
-        let (handle, size) = told(native::accept(self.handle, &mut address))?;
-        Ok((Socket { handle }, RawAddress::filled(address, size.to_le_bytes())))
+        let (handle, size) = told(native::accept(self.handle(), &mut address))?;
+        Ok((Socket::owning(handle), RawAddress::filled(address, size.to_le_bytes())))
     }
 
     #[partial]
@@ -121,7 +138,7 @@ impl Socket {
         if is_no_address(address) {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
-        told(native::connect(self.handle, address))
+        told(native::connect(self.handle(), address))
     }
 
     /// As `connect`, for datagrams. From now on it reports one that is lost, as Linux does.
@@ -130,7 +147,7 @@ impl Socket {
     #[unconfined]
     pub(crate) fn choose_peer(&self, address: &[u8]) -> io::Result<()> {
         self.connect(address)?;
-        told(native::report_lost(self.handle, true))
+        told(native::report_lost(self.handle(), true))
     }
 
     #[partial]
@@ -141,7 +158,7 @@ impl Socket {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
         self.set_nonblocking(true)?;
-        let answer = native::connect(self.handle, address);
+        let answer = native::connect(self.handle(), address);
         self.set_nonblocking(false)?;
         match answer {
             Err(code) if code == native::WOULD_BLOCK => {}
@@ -155,7 +172,7 @@ impl Socket {
         while let Some(left) = timeout.checked_sub(Instant::try_now()?.duration_since(start)) {
             let millis = left.as_millis();
             let millis = if millis < 0x7fff_ffff { millis as u32 + 1 } else { 0x7fff_ffff };
-            if told(native::wait_for_connection(self.handle, millis))? {
+            if told(native::wait_for_connection(self.handle(), millis))? {
                 return match self.take_error()? {
                     Some(error) => Err(error),
                     None => Ok(()),
@@ -174,7 +191,7 @@ impl Socket {
             Shutdown::Write => 1,
             Shutdown::Both => 2,
         };
-        told(native::shutdown(self.handle, how))
+        told(native::shutdown(self.handle(), how))
     }
 
     #[partial]
@@ -182,7 +199,7 @@ impl Socket {
     #[unconfined]
     pub(crate) fn local_address(&self) -> io::Result<RawAddress> {
         let mut address = [0; ROOM];
-        let size = told(native::local_address(self.handle, &mut address))?;
+        let size = told(native::local_address(self.handle(), &mut address))?;
         Ok(RawAddress::filled(address, size.to_le_bytes()))
     }
 
@@ -191,7 +208,7 @@ impl Socket {
     #[unconfined]
     pub(crate) fn peer_address(&self) -> io::Result<RawAddress> {
         let mut address = [0; ROOM];
-        let size = told(native::peer_address(self.handle, &mut address))?;
+        let size = told(native::peer_address(self.handle(), &mut address))?;
         Ok(RawAddress::filled(address, size.to_le_bytes()))
     }
 
@@ -205,7 +222,7 @@ impl Socket {
         if buffer.is_empty() {
             return Ok(0);
         }
-        told(native::receive(self.handle, buffer, false))
+        told(native::receive(self.handle(), buffer, false))
     }
 
     /// On an error, what was read so far stays.
@@ -238,14 +255,14 @@ impl Socket {
         if pieces.is_empty() {
             return Ok(0);
         }
-        told(unsafe { native::receive_pieces(self.handle, &pieces) })
+        told(unsafe { native::receive_pieces(self.handle(), &pieces) })
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        told(native::send(self.handle, bytes))
+        told(native::send(self.handle(), bytes))
     }
 
     #[partial]
@@ -262,7 +279,7 @@ impl Socket {
         if pieces.is_empty() {
             return Ok(0);
         }
-        told(unsafe { native::send_pieces(self.handle, &pieces) })
+        told(unsafe { native::send_pieces(self.handle(), &pieces) })
     }
 
     // ---- Datagrams
@@ -272,7 +289,7 @@ impl Socket {
     #[never_panics]
     #[unconfined]
     pub(crate) fn receive_data(&self, buffer: &mut [u8], peeks: bool) -> io::Result<usize> {
-        told(native::receive(self.handle, buffer, peeks))
+        told(native::receive(self.handle(), buffer, peeks))
     }
 
     /// It also gives the sender.
@@ -281,7 +298,7 @@ impl Socket {
     #[unconfined]
     pub(crate) fn receive(&self, buffer: &mut [u8], peeks: bool) -> io::Result<(usize, RawAddress)> {
         let mut sender = [0; ROOM];
-        let (count, size) = told(native::receive_from(self.handle, buffer, peeks, &mut sender))?;
+        let (count, size) = told(native::receive_from(self.handle(), buffer, peeks, &mut sender))?;
         Ok((count, RawAddress::filled(sender, size.to_le_bytes())))
     }
 
@@ -292,7 +309,7 @@ impl Socket {
         if is_no_address(address) {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
-        told(native::send_to(self.handle, bytes, address))
+        told(native::send_to(self.handle(), bytes, address))
     }
 }
 

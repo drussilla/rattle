@@ -22,6 +22,7 @@ const IP_ADD_MEMBERSHIP: u32 = 12;
 const IP_DROP_MEMBERSHIP: u32 = 13;
 
 const SOL_IPV6: u32 = 41;
+const IPV6_UNICAST_HOPS: u32 = 4;
 const IPV6_MULTICAST_LOOP: u32 = 11;
 const IPV6_ADD_MEMBERSHIP: u32 = 12;
 const IPV6_DROP_MEMBERSHIP: u32 = 13;
@@ -31,21 +32,21 @@ impl Socket {
     #[never_panics]
     #[unconfined]
     fn number(&self, level: u32, name: u32) -> io::Result<u32> {
-        told(native::option(self.handle, level, name))
+        told(native::option(self.handle(), level, name))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     fn set_number(&self, level: u32, name: u32, value: u32) -> io::Result<()> {
-        told(native::set_option(self.handle, level, name, &value.to_le_bytes()))
+        told(native::set_option(self.handle(), level, name, &value.to_le_bytes()))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn set_nonblocking(&self, is_on: bool) -> io::Result<()> {
-        told(native::set_nonblocking(self.handle, is_on))
+        told(native::set_nonblocking(self.handle(), is_on))
     }
 
     #[partial]
@@ -104,18 +105,25 @@ impl Socket {
         self.set_number(SOL_SOCKET, SO_SNDTIMEO, encode_timeout(timeout)?)
     }
 
+    /// Each version of IP has an option of its own, and refuses the other's.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn ttl(&self) -> io::Result<u32> {
-        self.number(SOL_IP, IP_TTL)
+        match self.number(SOL_IPV6, IPV6_UNICAST_HOPS) {
+            Ok(hops) => Ok(hops),
+            Err(_) => self.number(SOL_IP, IP_TTL),
+        }
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn set_ttl(&self, ttl: u32) -> io::Result<()> {
-        self.set_number(SOL_IP, IP_TTL, ttl)
+        match self.set_number(SOL_IPV6, IPV6_UNICAST_HOPS, ttl) {
+            Ok(()) => Ok(()),
+            Err(_) => self.set_number(SOL_IP, IP_TTL, ttl),
+        }
     }
 
     #[partial]
@@ -164,28 +172,28 @@ impl Socket {
     #[never_panics]
     #[unconfined]
     pub(crate) fn join_v4(&self, membership: [u8; 8]) -> io::Result<()> {
-        told(native::set_option(self.handle, SOL_IP, IP_ADD_MEMBERSHIP, &membership))
+        told(native::set_option(self.handle(), SOL_IP, IP_ADD_MEMBERSHIP, &membership))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn leave_v4(&self, membership: [u8; 8]) -> io::Result<()> {
-        told(native::set_option(self.handle, SOL_IP, IP_DROP_MEMBERSHIP, &membership))
+        told(native::set_option(self.handle(), SOL_IP, IP_DROP_MEMBERSHIP, &membership))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn join_v6(&self, membership: [u8; 20]) -> io::Result<()> {
-        told(native::set_option(self.handle, SOL_IPV6, IPV6_ADD_MEMBERSHIP, &membership))
+        told(native::set_option(self.handle(), SOL_IPV6, IPV6_ADD_MEMBERSHIP, &membership))
     }
 
     #[partial]
     #[never_panics]
     #[unconfined]
     pub(crate) fn leave_v6(&self, membership: [u8; 20]) -> io::Result<()> {
-        told(native::set_option(self.handle, SOL_IPV6, IPV6_DROP_MEMBERSHIP, &membership))
+        told(native::set_option(self.handle(), SOL_IPV6, IPV6_DROP_MEMBERSHIP, &membership))
     }
 
     #[partial]

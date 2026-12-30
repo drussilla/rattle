@@ -89,8 +89,22 @@ fn copies() {
     drop(receiver);
     sender.send_to(b"abc", to).unwrap();
     assert!(copy.recv(&mut [0; 8]).unwrap() == 3);
+    // They are one socket, so a peer of one is the other's.
+    let other = sender.try_clone().unwrap();
+    sender.connect(to).unwrap();
+    assert!(other.peer_addr().unwrap() == to);
+    assert!(other.send(b"abcd").unwrap() == 4 && copy.recv(&mut [0; 8]).unwrap() == 4);
     let text = format!("{copy:?}");
     assert!(text.starts_with(&format!("UdpSocket {{ addr: {to}, socket: ")));
+}
+
+/// On Linux, such an address means this machine.
+fn reaches_no_address_in_particular() {
+    let ((sender, _), (receiver, to)) = (bound("127.0.0.1"), bound("127.0.0.1"));
+    assert!(sender.send_to(b"abc", ("0.0.0.0", to.port())).unwrap() == 3);
+    assert!(receiver.recv(&mut [0; 8]).unwrap() == 3);
+    sender.connect(("0.0.0.0", to.port())).unwrap();
+    assert!(sender.peer_addr().unwrap() == to);
 }
 
 fn main() {
@@ -100,5 +114,6 @@ fn main() {
     hears_nothing_of_a_lost_one();
     hears_that_its_peer_is_gone();
     copies();
+    reaches_no_address_in_particular();
     println!("ok");
 }

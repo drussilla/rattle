@@ -66,8 +66,8 @@ since the first one, and then says what to delete.
 - [Library.ps1](native/Library.ps1) copies upstream's `library/os` and
   `library/std` and lays the files in [native/library](native/library) over
   them. Those call Windows's DLLs directly. Paths, threads, files, folders,
-  clocks and arguments work. A program that uses sockets, signals or pipes
-  doesn't build, and the error names the calls. Until 26 December 2026 a C
+  clocks, arguments and [networking](native/Design-Network.md) work. A program that uses
+  signals, pipes or Unix sockets doesn't build, and the error names what is missing. Until 26 December 2026 a C
   file, `linux.c`, translated the library's Linux calls instead.
 - [TestLibrary.ps1](TestLibrary.ps1) tests that library.
 - From generation 2 on, the other crates below the program are compiled from
@@ -1108,7 +1108,7 @@ It cannot diagnose a failure before name resolution.
 1. **Prove something of an `.exe`.** Proofs can be [checked here](README.md#check-proofs), but
    they are about x86-64 Linux. The library's Windows files have no contracts, and
    no theorem covers the ARM64 back end. The compiler's own proofs weren't checked here.
-2. **Complete the library.** Programs that use sockets, signals, pipes or the
+2. **Complete the library.** Programs that use signals, pipes, Unix sockets or the
    owners of files don't build.
 3. **Compile what is still refused.** The back end declines some rare operations
    that no part of the compiler uses. [Design.md](native/Design.md#what-it-compiles)
