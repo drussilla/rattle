@@ -26,6 +26,15 @@ $assuming = Get-Own 'tests/programs/assuming'
 Assert-Same 'The axioms of assuming' $assuming.Axioms @('assuming::swap_bytes','assuming::text::*','numbers')
 Assert-Same 'What assuming needs' $assuming.Needs @('numbers','core')
 
+# A constructor in foreign code runs with no import, so a program's axioms have to name each crate that has any.
+Assert-Same 'What foreign code assuming has' (Get-UnnamedForeign (Get-ProvedCrates $rattle "$rattle/tests/programs/assuming" @())) @()
+$crates = Get-ProvedCrates $rattle "$rattle/tests/programs/assuming" @()
+$crates['assuming'].Axioms = @('assuming::swap_bytes','numbers_too::last')
+Assert-Same 'What foreign code no axiom names' (Get-UnnamedForeign $crates) @('numbers')
+$crates['assuming'].Axioms = @('numbers::last')
+Assert-Same 'A program names its own by its rule' (Get-UnnamedForeign $crates) @()
+Assert-Same 'What cat has' (Get-UnnamedForeign (Get-ProvedCrates $rattle "$rattle/tests/programs/cat" @())) @()
+
 $refused = ''
 try { $null = Get-Own 'tests/programs/destructors/late' } catch { $refused = "$_" }
 Assert-Same 'What is said of late' $refused 'Upstream has no proof of tests/programs/destructors/late.'

@@ -36,6 +36,9 @@ options:
   --interface FILE          the interface of a dependency
   --codegen-interface FILE  the codegen interface of a dependency
   --codegen-output FILE     where the interface step also writes the codegen interface
+  --axiom PATH              let a verdict take the contracts of the foreign functions in a crate or
+                            MODULE::*, or of this one, as axioms, and list them beside its file; it
+                            checks no foreign code, and core's theorem has to be --sliced
   --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
                             each step that reads those proofs needs it too, and a verdict lists it
   --logic NAME=FOLDER       a library of the logic, after those that it imports
@@ -58,7 +61,7 @@ options:
                             trial over its cache faster
   --unproved-module MODULE  prove only as much of it as the other modules use
   --threads COUNT           how many threads to use (default: 1)
-  --processor NAME          for a theorem or a verdict, x86-64-v3 (default) or
+  --processor NAME          for a theorem or a verdict with no foreign axiom, x86-64-v3 (default) or
                             x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI too; it is the
                             processor of the program for Linux
 

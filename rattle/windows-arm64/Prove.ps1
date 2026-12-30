@@ -32,6 +32,11 @@ $image = (Resolve-Path -LiteralPath "$(Split-Path $Prover)/antt.dll").Path
 $program = Get-TextHash ("$((Get-FileHash -LiteralPath $Prover).Hash) $((Get-FileHash -LiteralPath $image).Hash)")
 $crates = Get-ProvedCrates $rattle (Resolve-Path -LiteralPath $Crate).Path $Needs
 $own = @($crates.Values)[-1]
+# Axioms on foreign code, which only a verdict takes. Those with a dot are of the logic.
+$foreign = @($own.Axioms | Where-Object { $_ -and !$_.Contains('.') })
+if ($Whole -and $own.IsProgram -and ($unnamed = @(Get-UnnamedForeign $crates))) {
+    throw "$($unnamed -join ', ') has foreign code, so the axioms of $($own.Name) need a path in it."
+}
 $results = [IO.Directory]::CreateDirectory("$win/build/prove-results").FullName.Replace('\','/')
 
 # antt trusts what a folder has already. So a folder's name has a hash of all that goes into its files, and
@@ -117,15 +122,17 @@ foreach ($it in $crates.Values) {
     # A program has no contracts step, so its theorem checks its specs too.
     $mine = if ($it.IsProgram) { @(Add-Option '--spec' $it.Specs) } else { '--contracts', $result.Contracts }
     $asked = @(if ($Trial) { '--trial'; if ($Only) { '--only', $Only } })
-    $result.Theorem = Invoke-ProofStep $it.Name $it.Place 'theorem' "$($it.Name).theorem" ($itself + $options + $contracts + $mine + $asked + $processor +
-        @(Add-Option '--unproved-module' $it.Unproved) + @(Add-Option '--antt' $it.Proofs) + '--untracked' + $it.Root) ($it.Sources + $specs + $proofs)
-    if ($Trial -or $it.IsProgram) { continue }
+    # core has pointers to C functions, which a verdict with foreign axioms refuses. So that takes only what it needs of
+    # core, and type checks it itself.
+    $isSliced = $it.Name -ceq 'core' -and $foreign
+    $result.Theorem = Invoke-ProofStep $it.Name ($isSliced ? 'core.sliced' : $it.Place) 'theorem' "$($it.Name).theorem" ($itself + $options + $contracts + $mine + $asked + $processor +
+        @(if ($isSliced) { '--sliced' }) + @(Add-Option '--unproved-module' $it.Unproved) + @(Add-Option '--antt' $it.Proofs) + '--untracked' + $it.Root) ($it.Sources + $specs + $proofs)
+    if ($Trial -or $it.IsProgram -or $isSliced) { continue }
     $result.Theorem = Invoke-ProofStep $it.Name $it.Place 'typing' "$($it.Name).typing" ($itself + $common + $axioms +
         @(Add-Option '--contracts' @($all | ForEach-Object { $made[$_].Contracts })) + $result.Theorem) @()
 }
 
-$foreign = @($own.Axioms | Where-Object { !$_.Contains('.') })
-if ($Whole -and $own.IsProgram -and !$foreign) {
+if ($Whole -and $own.IsProgram) {
     $linux = Invoke-Alone $results { Get-Logic "$results/logic-files" -ForVerdict }
     $words = Get-LogicWords $linux
     $host_ = Invoke-ProofStep 'linux' 'linux' 'logic' 'checked' $words @($linux.Hashes) $checked
@@ -138,11 +145,11 @@ $below = @($crates.Keys | Select-Object -SkipLast 1)
 if ($Trial) { Write-Host "$($own.Name): nothing is open, but this was only a trial." }
 elseif (!$below) { Write-Host "$($own.Name) is proved for x86-64 Linux. It needs no other crate." }
 elseif (!$Whole) { Write-Host "$($own.Name) is proved for x86-64 Linux, if the contracts of $($below -join ', ') hold. They weren't proved here." }
-elseif ($foreign) { Write-Host "$($own.Name) and all below it are proved for x86-64 Linux. It gets no verdict here, since that needs the foreign code that it calls, built for Linux: $($foreign -join ', ')." }
 elseif ($own.IsProgram) {
     $where = $own.Processor ? "x86-64 Linux, on $($own.Processor)," : 'x86-64 Linux'
     $if = $own.Axioms ? ", if these axioms hold: $($own.Axioms -join ', ')" : ''
-    Write-Host "$($own.Name) has a verdict: the program for $where keeps its contract$if."
+    $but = $foreign ? ' No foreign code was checked.' : ''
+    Write-Host "$($own.Name) has a verdict: the program for $where keeps its contract$if.$but"
 }
 else { Write-Host "$($own.Name) and all below it are proved for x86-64 Linux." }
 $left = @($crates.Values | Where-Object { $_.Unproved -and ($Whole -or $_.Name -ceq $own.Name) })

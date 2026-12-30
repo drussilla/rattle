@@ -33,7 +33,7 @@ good evidence for the `.exe` too, but not a guarantee, and the tools don't call 
 - A verdict on an `.exe`, or a program for Linux. `verdict` writes a sentence that says what was checked, or
   MIR with `--mir`.
 - A model of Windows, or contracts for the Windows files of the library.
-- `extern "C"`, and foreign functions in general. Only `extern "Rust"` imports work.
+- Foreign code in an `.exe` in general: only `extern "Rust"` imports work there. A proof of a program that calls C is fine.
 - AnTT without Rust. AnTT is a Rust program on Linux too.
 
 ## What would make it a failure
@@ -91,6 +91,13 @@ compiler/proving, cli, driver ── rattle.exe ── rattle-prove.exe, which i
 - **A verdict's file.** Upstream's verdict writes an executable for Linux, whose code generator isn't in this program. MIR
   can't hold the machine code of an `asm fn`, so a verdict here writes [a sentence](prove/outcome.rt) unless it is
   asked for MIR. It first refuses all that upstream's would: two paths with one id, and an `asm fn` without machine code.
+- **Foreign code.** For a program that calls C or Rust, upstream's verdict takes the contracts of those functions as axioms,
+  and lists them. It wants an image, which is the foreign code as linked for Linux. But what it proves never reads that:
+  the image is for the executable, which isn't made here. So here `--axiom PATH` alone asks for such a verdict, and `--image` is
+  refused. The verdict still makes upstream's adapters, since no function may have the id of one. What only an image shows
+  isn't checked: that each function is there, under its name. As under Bazel, the axioms have to name each crate that has
+  foreign code. Such a verdict refuses `core`'s pointers to C functions, so `Prove.ps1` proves `core` again with `--sliced`,
+  and the verdict takes only what the program needs of it.
 - **Stale files.** Upstream warns that AnTT trusts its caches. So `Prove.ps1` keys each folder of
   results by a hash of all that went into it, and never reuses part of one.
 
@@ -102,23 +109,25 @@ On a machine with 16 GB that other programs shared, on 2026-12-29:
   `Prove.ps1` lists those.
 - `core` took 486 s with one thread and committed up to 9.9 GB. `std` took 421 s, and up to 9.8 GB. With two
   threads, `core` was stopped by hand when memory got short, so whether it fits is open. Windows has to be free to grow its page file.
-- All that upstream proves of `tests/programs` is proved: 166 crates, of which 118 are programs with a verdict and 47 are
-  libraries. The last is `assuming`, a program that calls C. It is proved, but a verdict on it needs that C as built for
-  Linux. With two at once that took 42 minutes, and each verdict up to 4.5 GB. Upstream has no proof of
+- All that upstream proves of `tests/programs` is proved: 166 crates, of which 119 are programs with a verdict and 47 are
+  libraries. With two at once that took 40 minutes, and each verdict up to 4.5 GB. Upstream has no proof of
   three more: `destructors/chain`, `destructors/late` and `orders/scalars`.
+- One of those programs is `assuming`, which calls C and Rust, so its verdict has six axioms. `forged` and `rust/handles`
+  in `tests/ffi` have such a verdict too.
 - [TestProve.ps1](../TestProve.ps1) changes [sift](tests/prove/sift), a small crate, in seven ways, and each is refused in the
   step and for the reason that it should be: wrong code, a false contract, a panic, a wrong invariant, a hole, an axiom
   and a type error. With `-Whole`, so are a `cat` that returns the wrong status, a verdict that lacks one
   crate's theorem, machine code that gives another register, and machine code for a body with effects. A wrong program
-  among others is found, and the others still get their verdicts.
+  among others is found, and the others still get their verdicts. A foreign function that no axiom allows is refused.
 - [ProveVariants.ps1](../ProveVariants.ps1) runs upstream's `tests/programs/variants.sh`, which edits its programs in ways that have to
-  fail, each for a reason that it gives, and in harmless ways that still have to prove. All 370 cases of 44 programs came
-  out as it says: 266 were refused and 104 proved. That took 71 minutes with two at once, and 9 more for `guard` by itself,
-  which proves `std` again. The script edits a copy of upstream's: it takes the library's results from `Prove.ps1`,
-  copies less and uses fewer threads. `TestProve.ps1 -Whole` checks that it reports a case that isn't so.
+  fail, each for a reason that it gives, and in harmless ways that still have to prove. All 406 cases of 45 programs came
+  out as it says: 290 were refused and 116 proved. That took 66 minutes with two at once, and by themselves 9 more for `guard`,
+  which proves `std` again, and 15 for `assuming`, which proves `core`. The script edits a copy of upstream's: it takes the
+  library's results from `Prove.ps1`, copies less, uses fewer threads and gives `assuming` no image. `TestProve.ps1 -Whole`
+  checks that it reports a case that isn't so.
 
-**Not checked here:** the compiler's own proofs. Of `variants.sh`, those of `assuming`, which need its C as built for Linux, and
-three runs of a changed `cp`, which is a program for Linux. `library_variants.sh` and `cells` have more, which upstream's own test
+**Not checked here:** the compiler's own proofs. Of `variants.sh`, three runs of a changed `cp`, which is a program for Linux.
+`library_variants.sh` and `cells` have more, which upstream's own test
 doesn't run either. Three programs with AVX-512 have a second build without it (`avx512.v3`, `avx512_copies.v3` and `floats.v3`),
 whose verdicts were not made. No program was run on Linux.
 

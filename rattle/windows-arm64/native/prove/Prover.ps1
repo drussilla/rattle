@@ -15,9 +15,13 @@ function New-WindowsProver([string]$Destination, [string]$Codegen) {
     $files['rattle/proved.rt'] = "use crate::bodies;`nuse crate::ids::Ids;`nuse cli::arguments::Arguments;`nuse cli::{disk, mir_file};`nuse prover::Verdict;`n`n" +
         (Get-CompilerDefinitions 'cli/rattle/src/proved.rt' '^/// For another backend\.[^\n]*\n#\[never_panics\]\n#\[unconfined\]\npub fn write_mir\(.*?^\}') + "`n"
 
+    # The ids that a link would make for the foreign functions, which no other name may have.
+    $files['rattle/hosted.rt'] = "use cli::messages;`nuse layout::{ItemMap, Types};`nuse object::Definition;`nuse prover::ConditionalVerdict;`n`npub " +
+        (Get-CompilerDefinitions 'cli/rattle/src/hosted.rt' '(?<=^#\[never_panics\]\n)fn adapters_of\(.*?^\}') + "`n"
+
     # What this folder stands in for.
     $usage = Get-Usage $files
-    $replaced = [ordered]@{ 'main.rt' = $rattle['main.rt']; 'the usage' = $usage }
+    $replaced = [ordered]@{ 'main.rt' = $rattle['main.rt']; 'hosted.rt' = $rattle['hosted.rt']; 'the usage' = $usage }
     Assert-Upstream $replaced "$PSScriptRoot/upstream.txt" 'native/prove'
     Add-Sources $files "$PSScriptRoot/../command/cli" 'cli' 'usage.rt'
     Add-Sources $files "$PSScriptRoot/../command/codegen" 'codegen'
@@ -30,15 +34,55 @@ function New-WindowsProver([string]$Destination, [string]$Codegen) {
 
     Write-Copy $Destination $files $PSCommandPath {
         Edit-Cli "$Destination/cli" $usage
+        Edit-Axioms "$Destination/cli/arguments.rt" "$Destination/rattle/axioms.rt"
         Edit-Codegen "$Destination/codegen"
         Edit-Proofs "$Destination/rattle/proofs.rt"
     }
     @{ Roots = Get-CommandRoots $Destination; Main = "$Destination/rattle/rattle-prove.rt" }
 }
 
+# Upstream's verdict needs an image of the foreign code to link its executable, and for nothing that it proves. So here
+# an axiom on foreign code is what asks for a conditional verdict.
+function Edit-Axioms([string]$Arguments, [string]$Axioms) {
+    Edit-Text $Arguments 'matches!(self.step, Step::Theorem | Step::Verdict) && self.image.is_none();' 'matches!(self.step, Step::Theorem | Step::Verdict) && self.axioms.is_empty();'
+    Edit-Text $Arguments '"error: only `theorem`, and `verdict` with no `--image`, take this `--processor`"' '"error: only `theorem`, and `verdict` with no `--axiom` for foreign code, take this `--processor`"'
+    Edit-Text $Arguments 'self.writes_mir && (self.image.is_some() ||' 'self.writes_mir && (!self.axioms.is_empty() ||'
+    Edit-Text $Arguments '"error: only a verdict with no `--image` takes `--mir`"' '"error: only a verdict with no `--axiom` for foreign code takes `--mir`"'
+    Edit-Text $Arguments @'
+        if self.image.is_some() && !matches!(self.step, Step::Link | Step::Verdict) {
+            return Err(String::from("error: only `link` and `verdict` take an `--image`"));
+        }
+        if !self.axioms.is_empty()
+            && (self.image.is_none() || !matches!(self.step, Step::Verdict))
+        {
+            return Err(String::from(
+                "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
+            ));
+        }
+'@ @'
+        if self.image.is_some() {
+            return Err(String::from(
+                "error: a verdict here makes no executable, so it takes no `--image`",
+            ));
+        }
+        if !self.axioms.is_empty() && !matches!(self.step, Step::Verdict) {
+            return Err(String::from(
+                "error: only a verdict takes an `--axiom` for foreign code",
+            ));
+        }
+'@
+    Edit-Text $Axioms 'No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.\n' 'No foreign code was checked, or looked for. An executable would also trust the backend, the link, libc and all other foreign code.\n'
+}
+
 # A verdict writes no executable.
 function Edit-Proofs([string]$File) {
-    Remove-Functions $File 'conditional_verdict','note_space'
+    Remove-Functions $File 'note_space'
+    Edit-Text $File @'
+    note_space(arguments.runtime())?;
+    crate::hosted::write_executable(arguments, &verdict, ids, &described, pool)
+'@ @'
+    crate::outcome::write_conditional(arguments, &verdict, ids, &described)
+'@
     Edit-Text $File @'
     let config = arguments.runtime();
     if !arguments.writes_mir {

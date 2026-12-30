@@ -24,7 +24,7 @@ foreach ($file in 'rattle-prove.exe','antt.dll') { if (Test-Path -LiteralPath "$
 
 $crates = 'compiler/cli','compiler/driver','compiler/engine','compiler/encoding','compiler/elaborate','compiler/limits','compiler/types',
     'compiler/backend/link/versions:link_versions','compiler/backend/bodies:mir_library','compiler/backend/codegen',
-    'compiler/backend/object','compiler/backend/runtime','compiler/pool','compiler/pool/parallel','compiler/resolve',
+    'compiler/backend/abi/ffi/adapters','compiler/backend/abi/layout','compiler/backend/object','compiler/backend/runtime','compiler/pool','compiler/pool/parallel','compiler/resolve',
     'compiler/mir','compiler/base','compiler/antt','compiler/proving/known-logic:known_logic','compiler/proving/statements',
     'compiler/proving/goals','compiler/proving/prover'
 $built = & "$win/BuildNative.ps1" "$win/native/prove/rattle-prove.rt" -Command $Command -Crate $crates -Directory $work

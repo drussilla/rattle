@@ -4,11 +4,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Prover,
-    # The programs, by variants.sh's names. Without any, it is those that upstream checks, except for assuming.
+    # The programs, by variants.sh's names. Without any, it is those that upstream checks.
     [string[]]$Name,
     # A file with more functions like those of variants.sh.
     [string]$Cases,
-    # How many programs to check at once. A verdict commits about 5 GB of memory. guard proves std again, which takes 10 GB.
+    # How many programs to check at once. A verdict commits about 5 GB of memory. guard proves std again, and assuming
+    # core, which takes 10 GB each.
     [ValidateRange(1,16)][int]$Jobs = 1
 )
 $ErrorActionPreference = 'Stop'
@@ -106,8 +107,7 @@ exit $status
     $script:text = [IO.File]::ReadAllText($script)
     $listed = [regex]::Match($script:text, '(?m)^programs=\$\{VARIANTS:-"([a-z_ ]+)"\}$')
     if (!$listed.Success) { throw 'variants.sh has no list of its programs.' }
-    # assuming needs its C code, built for Linux.
-    $programs = @($asked ? $asked : @($listed.Groups[1].Value.Split(' ') | Where-Object { $_ -cne 'assuming' }))
+    $programs = @($asked ? $asked : $listed.Groups[1].Value.Split(' '))
     Edit-Script '--threads 8' '--threads 1'
     Edit-Script '(jobs -r | wc -l) >= 4' "(jobs -r | wc -l) >= $Jobs"
     # Git's cp takes minutes for so many files.
@@ -157,6 +157,11 @@ $($Cases ? [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Cases).Path) : '')
     # These run the program, which is for Linux.
     Edit-Script "`ncopies() (`n" "`ncopies() { echo `"not run on Windows: `$3`"; }`nruns_copies() (`n"
     [IO.File]::WriteAllText($script, $script:text.ReplaceLineEndings("`n"))
+    # The verdict here links nothing, so it takes no image.
+    $calls = "$root/tree/tests/programs/assuming/variants.sh"
+    $script:text = [IO.File]::ReadAllText($calls)
+    Edit-Script 'image=(--image "$here/assuming/assuming_image")' 'image=()'
+    [IO.File]::WriteAllText($calls, $script:text)
     $all = @(Get-ChildItem -LiteralPath (Split-Path $script) -File -Recurse -Filter '*variants*.sh' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
     foreach ($it in $programs) { if ($all -cnotmatch "(?m)^check_$([regex]::Escape($it))\(\)") { throw "variants.sh has no program named $it." } }
 

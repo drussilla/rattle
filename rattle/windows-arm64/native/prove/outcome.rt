@@ -1,10 +1,11 @@
 //! What a verdict writes here when it isn't asked for MIR: a sentence, since this command makes no program.
 
 use crate::ids::Ids;
+use crate::{axioms, hosted};
 use cli::arguments::Arguments;
 use cli::disk;
 use object::Code;
-use prover::Verdict;
+use prover::{ConditionalVerdict, Verdict};
 
 /// It refuses what upstream's step refuses before it writes a program.
 pub fn write(arguments: &Arguments<'_>, verdict: &Verdict, ids: Ids) -> Result<(), String> {
@@ -27,4 +28,31 @@ pub fn write(arguments: &Arguments<'_>, verdict: &Verdict, ids: Ids) -> Result<(
         arguments.crate_name
     );
     disk::write(arguments.output, sentence.as_bytes())
+}
+
+/// For a program that calls foreign code. It refuses what upstream's step does, but for what only an image shows: that
+/// it lacks an import, or can't be joined.
+pub fn write_conditional(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    ids: Ids,
+    logic_axioms: &[String],
+) -> Result<(), String> {
+    axioms::check(&arguments.axioms, verdict.imports())?;
+    // Making these adds their ids to those that are checked next.
+    let _adapters = hosted::adapters_of(verdict)?;
+    ids.with_own()?;
+
+    let list = axioms::list(verdict.imports(), logic_axioms);
+    disk::note(list.trim_end())?;
+    disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
+    let sentence = format!(
+        "The MIR of the program `{}` for x86-64 Linux keeps the contract of its `main`, if the axioms listed beside this file hold. No foreign code was checked. This file is no program.\n",
+        arguments.crate_name
+    );
+    if let Err(message) = disk::write(arguments.output, sentence.as_bytes()) {
+        disk::remove_old(&disk::axioms_beside(arguments.output))?;
+        return Err(message);
+    }
+    Ok(())
 }

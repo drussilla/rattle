@@ -2,13 +2,13 @@
 
 # Attributes that say how to build a crate or schedule its proofs, and nothing about what is proved.
 $ignored = 'const_eval','large','sliced','threads','tags','visibility','size','proof_megabytes','o3','profile','whole_program','proves_on_build',
-    'test_deps','unproved_tests','fallback','cc_deps','rust_deps',
+    'test_deps','unproved_tests','fallback',
     # Those of program_test, which say how to run the program.
     'arguments','input','interpret','loopback','optimize_too','output','signal','status','ulimits','variables'
 
 # Reads a crate's rule. A label has no leading slashes. Without a BUILD.bazel, the crate has its folder's name and Needs.
 function Read-CrateRule([string]$Folder, [string]$Name, [string[]]$Needs) {
-    $rule = @{ Name = $Name; Needs = @($Needs); Unproved = @(); Axioms = @(); Depth = ''; Processor = ''; Proved = $true; UsesCore = $true }
+    $rule = @{ Name = $Name; Needs = @($Needs); Unproved = @(); Axioms = @(); Depth = ''; Processor = ''; Proved = $true; UsesCore = $true; IsForeign = $false }
     if (!(Test-Path -LiteralPath "$Folder/BUILD.bazel")) { return $rule }
     $text = [regex]::Replace([IO.File]::ReadAllText("$Folder/BUILD.bazel").ReplaceLineEndings("`n"), '(?m)^\s*#.*\n', '')
     $bodies = @([regex]::Matches($text, '(?ms)^(?:rattle_(?:library|binary)|program_test)\((.*?)(?:^\)|\)$)') | ForEach-Object { $_.Groups[1].Value })
@@ -35,6 +35,8 @@ function Read-CrateRule([string]$Folder, [string]$Name, [string[]]$Needs) {
             'processor' { $rule.Processor = $strings[0] }
             'proved' { $rule.Proved = $value -cne 'False' }
             'uses_core' { $rule.UsesCore = $value -ceq 'True' }
+            # An empty list still brings libc and Rust's std.
+            { $_ -cin 'cc_deps','rust_deps' } { $rule.IsForeign = $true }
             { $_ -cin $ignored } { }
             default { throw "$Folder/BUILD.bazel gives $_, which this script doesn't know." }
         }
@@ -84,7 +86,7 @@ function Get-ProvedCrates([string]$Rattle, [string]$Folder, [string[]]$Needs) {
             @(foreach ($it in Get-AnttFiles $Folder 'lemmas') { "Lemmas/$($it.Substring(7))=$Folder/$it" })
         $all[$Name] = [pscustomobject]@{
             Name = $Name; Folder = $Folder; Place = $isUpstreams -and !$isLibrary ? $path.Replace('/','.') : $Name
-            Root = "$Folder/src/$($roots[0])"; IsProgram = $roots[0].StartsWith('main.'); IsLibrary = $isLibrary
+            Root = "$Folder/src/$($roots[0])"; IsProgram = $roots[0].StartsWith('main.'); IsLibrary = $isLibrary; IsForeign = $rule.IsForeign
             Needs = @($labels | ForEach-Object { ($_ -split '[:/]')[-1] }); Unproved = $rule.Unproved; Axioms = $rule.Axioms; Depth = $rule.Depth; Processor = $rule.Processor
             Specs = $specs + @(foreach ($it in $proofs) { if ($it -cmatch '^proofs/Impls(\.antt$|/)') { "../$it=$Folder/$it" } })
             Proofs = @(foreach ($it in $proofs) { "$($it.Substring(7))=$Folder/$it" })
@@ -93,6 +95,14 @@ function Get-ProvedCrates([string]$Rattle, [string]$Folder, [string[]]$Needs) {
     }
     Add-ProvedCrate $Folder ([IO.Path]::GetFileName($Folder.TrimEnd('/','\')).Replace('-','_')) $Needs
     $all
+}
+
+# The crates that add foreign code to a program and that none of its axioms names. Such code can run with no import, as a
+# constructor does, so upstream refuses a program that doesn't say so. Its own needs no path.
+function Get-UnnamedForeign([Collections.Specialized.OrderedDictionary]$Crates) {
+    $own = @($Crates.Values)[-1]
+    $named = @($own.Name) + @($own.Axioms | Where-Object { $_ -and !$_.Contains('.') } | ForEach-Object { ($_ -split '::')[0] })
+    @($Crates.Values | Where-Object { $_.IsForeign -and $_.Name -cnotin $named } | ForEach-Object { $_.Name })
 }
 
 # Lists the crates of upstream at or below a folder: those that it proves, and those that it says it doesn't.

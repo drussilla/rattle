@@ -52,6 +52,18 @@ Assert-Refused 'An axiom' @('proofs/Lib.antt', "pub find-returns-clause-miss {�
     "axiom anything {𝓁} : {A : Type 𝓁} → A`npub find-returns-clause-miss {𝓁} : find-returns-clause-miss-goal {𝓁}`nfind-returns-clause-miss known _ i found = anything") 'theorem' 'this rests on the axiom'
 Assert-Refused 'A spec with a type error' @('specs/Lib.antt', 'below _ [] = []', 'below _ [] = 0') 'contracts' 'below _ [] = 0'
 
+# What a verdict takes for a program that calls foreign code. These are refused before any file is read.
+function Assert-Words([string]$What, [string[]]$Words, [string]$Reason) {
+    $said = (& $Prover @Words 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -eq 0 -or !$said.Contains($Reason)) { throw "$What should be refused with `"$Reason`", but:`n$said" }
+    Write-Host "$What is refused."
+}
+$verdict = 'verdict','--crate-name','app','--output',"$root/app.verdict"
+Assert-Words 'An image' ($verdict + '--image' + "$root/image" + '--axiom' + 'app::abs' + 'app.theorem') 'takes no `--image`'
+Assert-Words 'A theorem with a foreign axiom' @('theorem','--crate-name','app','--output',"$root/app.theorem",'--axiom','app::abs','main.rt') 'only a verdict takes an `--axiom` for foreign code'
+Assert-Words 'MIR with a foreign axiom' ($verdict + '--mir' + '--axiom' + 'app::abs' + 'app.theorem') 'with no `--axiom` for foreign code'
+Assert-Words 'Another processor with a foreign axiom' ($verdict + '--processor' + 'x86-64-v4+vbmi2+vnni+vpopcntdq' + '--axiom' + 'app::abs' + 'app.theorem') 'with no `--axiom` for foreign code'
+
 if ($Whole) {
     Assert-Proved 'The standard library' @("$PSScriptRoot/../library/std", '-Whole') 'std and all below it are proved for x86-64 Linux.'
     $cat = "$PSScriptRoot/../tests/programs/cat"
@@ -66,7 +78,15 @@ if ($Whole) {
     $count = 'core::sync::atomic::AtomicU64'
     Assert-Refused 'Machine code for a body with effects' @('src/main.rt', "{`n    x`n}",
         "{ let _old = COUNT.swap(1, core::sync::atomic::Ordering::AcqRel); x } static COUNT: $count = ${count}::new(0);") 'verdict' 'may only compute' $same -Whole
-    Assert-Proved 'A program that calls C' @("$PSScriptRoot/../tests/programs/assuming", '-Whole') 'It gets no verdict here'
+    $calls = "$PSScriptRoot/../tests/programs/assuming"
+    Assert-Proved 'A program that calls C' @($calls, '-Whole') 'keeps its contract, if these axioms hold: assuming::swap_bytes, assuming::text::*, numbers. No foreign code was checked.'
+    $given = @(Get-ChildItem -Path "$PSScriptRoot/build/prove-results/tests.programs.assuming/verdict-*/assuming.verdict.axioms")
+    if ($given.Count -ne 1) { throw 'The verdict on assuming should have one list of its axioms.' }
+    $listed = [IO.File]::ReadAllText($given[0].FullName)
+    foreach ($it in 'assuming::swap_bytes, of the symbol `htons`','numbers::exchange, of','numbers::last, of','numbers::quotient, of') {
+        if (!$listed.Contains("axiom $it")) { throw "The axioms of assuming should have $it, but are:`n$listed" }
+    }
+    Assert-Refused 'Foreign code that no axiom allows' @('BUILD.bazel', '            "numbers",', '            "numbers::exchange",') 'verdict' 'the contract of `numbers::last` as an axiom, and no `--axiom` allows that' $calls -Whole
     # The same words, but for one theorem and the file to write.
     $given = @(Get-ChildItem -Path "$PSScriptRoot/build/prove-results/tests.programs.cat/verdict-*/words")
     if ($given.Count -ne 1) { throw 'The words of the verdict should be there once.' }

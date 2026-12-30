@@ -23,7 +23,6 @@ $total = $left.Count
 if (!$total) { throw "Upstream proves no crate in $($Folder -join ', ')." }
 $running = [Collections.Generic.List[object]]::new()
 $failed = [Collections.Generic.List[string]]::new()
-$foreign = [Collections.Generic.List[string]]::new()
 $verdicts = 0; $done = 0
 try {
     while ($left.Count -or $running.Count) {
@@ -45,16 +44,14 @@ try {
             $isProgram = Test-Path -Path "$rattle/$($it.Crate)/src/main.r[st]"
             # What it says has to agree with its exit code.
             $hasVerdict = $said.Contains(' has a verdict: ')
-            $isForeign = $said.Contains(' It gets no verdict here')
-            $passed = $it.Process.ExitCode -eq 0 -and ($isProgram ? $hasVerdict -or $isForeign : $said.Contains(' are proved for x86-64 Linux.'))
-            if (!$passed) { $failed.Add($it.Crate) } elseif ($hasVerdict) { $verdicts++ } elseif ($isForeign) { $foreign.Add($it.Crate) }
+            $passed = $it.Process.ExitCode -eq 0 -and ($isProgram ? $hasVerdict : $said.Contains(' are proved for x86-64 Linux.'))
+            if (!$passed) { $failed.Add($it.Crate) } elseif ($hasVerdict) { $verdicts++ }
             $word = !$passed ? 'FAILED' : $hasVerdict ? 'verdict' : 'proved'
             Write-Host ('{0,3}/{1} {2,-7} {3} ({4:n0} s)' -f $done, $total, $word, $it.Crate, $it.Clock.Elapsed.TotalSeconds)
         }
     }
 } finally { foreach ($it in $running) { $it.Process.Kill($true) } }
 
-Write-Host "$verdicts programs have a verdict, and $($total - $verdicts - $failed.Count - $foreign.Count) libraries are proved, for x86-64 Linux."
-foreach ($it in $foreign) { Write-Host "$it is proved, but calls foreign code, so it has no verdict." }
+Write-Host "$verdicts programs have a verdict, and $($total - $verdicts - $failed.Count) libraries are proved, for x86-64 Linux."
 foreach ($it in $found | ForEach-Object { $_.Unproved }) { Write-Host "Upstream has no proof of $it." }
 if ($failed) { throw "These failed, and $logs has what each said: $($failed -join ', ')." }

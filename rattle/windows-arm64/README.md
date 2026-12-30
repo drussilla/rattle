@@ -60,10 +60,14 @@ theorem. AnTT is a Rust program, so this one needs cargo to build. `rattle.exe` 
   gives a program its verdict. `core` and `std` took 7 to 8 minutes
   each with `-Threads 1`, and committed up to 10 GB. More threads take more memory.
 - `ProvePrograms.ps1` does so for each crate of `tests/programs`, or of other folders that `-Folder`
-  names. With two at once it took 42 minutes, not counting the library. Each needs about 5 GB.
+  names. With two at once it took 40 minutes, not counting the library. Each needs about 5 GB.
+- A program that calls C or Rust gets a verdict too, if the `axioms` in its `BUILD.bazel` name those functions. It holds
+  if their contracts do, and `Prove.ps1` lists them. No foreign code is checked or needed. The first such program takes
+  8 more minutes and 10 GB, since it needs a theorem of `core` in another form.
 - `ProveVariants.ps1` runs upstream's `tests/programs/variants.sh` in Git's bash. Each wrong version of a program has to
   be refused for the reason that upstream gives, and each harmless edit still has to prove. `-Name macros` checks one
-  program. All took 80 minutes with two at once, but for `guard`, which proves `std` again and so needs 10 GB by itself.
+  program. All take about 90 minutes with two at once. But `guard` proves `std` again and `assuming` proves `core`, which
+  takes 10 GB each, so on a machine with 16 GB name those two by themselves, and all others in another run.
 - `-Trial` only says what is unproved, and `-Only find` only of `find`.
 - The first run checks the logic and the library's contracts, which took 5 minutes with 8 threads.
   `core`'s contracts committed up to 6 GB. Results are kept in `build/prove-results`, and used
