@@ -1,0 +1,125 @@
+//! Finds calls of methods that don't fit.
+//!
+//! Code that opens a `dyn` has a copy for each witness of its trait. Where the trait has arguments, some witnesses are
+//! for others, so their methods take or give other types. No `dyn` has such a witness there, and that copy never
+//! runs. But it has to be code, so its calls go to a function that nobody has, and what a witness lacks is `()`.
+
+use crate::Specializer;
+use crate::builder::Builder;
+use crate::lender::Lender;
+use crate::table::{NONE, Span};
+use crate::terms::members::{applied, counts};
+use crate::terms::{Environment, Kind, TermId, Terms, evaluate, own};
+use base::ItemId;
+use mir::{List, Operand, Ty};
+use std::collections::HashMap;
+
+/// The types that calls of methods have, by the numbers of their sites. The result's is the last.
+#[derive(Drop)]
+pub struct Fits {
+    pub is_checked: bool,
+    types: HashMap<u32, Vec<TermId>>,
+}
+
+/// A function that takes and gives anything, and is in no crate.
+pub fn misfit() -> ItemId {
+    ItemId::root("a method that doesn't fit")
+}
+
+impl Fits {
+    pub(crate) fn new() -> Fits {
+        Fits { is_checked: false, types: HashMap::new() }
+    }
+
+    pub(crate) fn note(&mut self, b: &Builder<'_>, site: u32, callee: TermId, arguments: List<'_, Operand>, result: TermId) {
+        if !self.is_checked || b.terms.known(callee).kind != Kind::Method {
+            return;
+        }
+        let mut types = Vec::new();
+        for it in arguments {
+            types.push(match it {
+                Operand::Copy(local) => b.variables.item(local).ty,
+                Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => own::own_type(&b.terms, ty),
+            });
+        }
+        types.push(result);
+        self.types.insert(site, types);
+    }
+}
+
+/// What a witness has for a part or a method that it lacks, which only happens in those copies.
+pub(crate) fn absent(terms: &mut Terms<'_>, witness: TermId, kind: Kind) -> TermId {
+    let node = terms.known(witness);
+    let is_known = match node.kind {
+        Kind::Impl => counts(terms, witness).is_some(),
+        Kind::Scalar | Kind::Const | Kind::Named | Kind::MaybeUninit | Kind::Array | Kind::Simd => true,
+        _ => false,
+    };
+    if !terms.is_lenient || node.is_open || !is_known {
+        return NONE;
+    }
+    if let Kind::Part = kind {
+        return own::own_type(terms, Ty::Unit);
+    }
+    let item = terms.item(misfit());
+    applied(terms, Kind::Function, item, &[]).unwrap_or(NONE)
+}
+
+/// For an instance whose terms have their values, before anything follows its calls.
+pub(crate) fn check<'s>(
+    s: &mut Specializer<'s>,
+    lender: &mut Lender<'_, 's, '_>,
+    instance: TermId,
+    sites: Span,
+    first_value: u32,
+) {
+    if !s.decoder.fits.is_checked {
+        return;
+    }
+    for index in 0..sites.len {
+        let site = sites.at(index);
+        let Some(types) = s.decoder.fits.types.get(&site).cloned() else { continue };
+        let (position, _) = s.decoder.sites.item(site);
+        let callee = s.graph.evaluated.later(first_value, position);
+        if fits(s, lender, evaluate::environment(instance), callee, &types) == Some(false) {
+            let item = s.b.terms.item(misfit());
+            if let Some(other) = applied(&mut s.b.terms, Kind::Function, item, &[]) {
+                let at = s.graph.evaluated.after(first_value, position);
+                s.graph.evaluated.put(at, other);
+            }
+        }
+    }
+}
+
+/// `None` if nothing says what the callee takes.
+fn fits<'s>(
+    s: &mut Specializer<'s>,
+    lender: &mut Lender<'_, 's, '_>,
+    outside: Environment,
+    callee: TermId,
+    types: &[TermId],
+) -> Option<bool> {
+    let node = s.b.terms.known(callee);
+    let body = lender.function(s.b.terms.items.item(node.payload))?.body?;
+    let function = body.get();
+    let terms = &mut s.b.terms;
+    let first = terms.items.len();
+    own::read(terms, &function.generics);
+    lender.lend_items(terms, first);
+
+    let mut wanted = Vec::new();
+    for ty in function.parameters.clone() {
+        wanted.push(own::own_type(terms, ty));
+    }
+    wanted.push(own::own_type(terms, function.result));
+    if wanted.len() != types.len() {
+        return Some(false);
+    }
+    let inside = evaluate::environment(callee);
+    for index in 0..types.len() {
+        if evaluate::value(terms, wanted[index], inside) != evaluate::value(terms, types[index], outside) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}

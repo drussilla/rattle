@@ -6,11 +6,13 @@
 use crate::{causes, finish, graph};
 use crate::session::Session;
 use crate::table::NONE;
-use crate::terms::members::{applied, counts};
-use crate::terms::{CLOSED, Kind, TermId, Terms, evaluate, fields, own};
+use crate::terms::constants::{self, Held, Wanted};
+use crate::terms::members::{applied, counts, trait_of};
+use crate::terms::{CLOSED, Kind, TermId, Terms, evaluate, fields, output, own};
 use base::ItemId;
 use layout::{Layouts, ShapeId};
-use mir::Generics;
+use mir::{Body, Entry, Function, Generics, List, PackedFunction, Ty};
+use mir_library::as_reader;
 
 /// Each has a place for every one that the impl declares.
 #[derive(Drop)]
@@ -19,6 +21,25 @@ pub struct Members {
     pub parts: Vec<Option<TermId>>,
     /// Instances, or `None` for a method with generic arguments of its own.
     pub methods: Vec<Option<TermId>>,
+}
+
+/// A witness that some table is for.
+#[derive(Drop)]
+pub struct Hidden {
+    /// A function of which only the terms matter. The last one is the witness.
+    pub terms: PackedFunction,
+    /// The trait of each argument of a bundle.
+    traits: Option<Vec<Option<ItemId>>>,
+}
+
+impl Hidden {
+    /// Whether this part may be a witness of the trait.
+    pub fn may_have(&self, part: u32, trait_id: ItemId) -> bool {
+        match &self.traits {
+            Some(traits) => traits.get(part as usize) == Some(&Some(trait_id)),
+            None => true,
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -92,6 +113,47 @@ impl<'a> Session<'a> {
         let node = terms.known(callee);
         let function = self.parts.lender.function(terms.items.item(node.payload)).and_then(|it| it.body);
         function.is_some_and(|it| it.get().generics.parameter_count == node.arguments.len)
+    }
+
+    /// Lets code call methods that don't fit. It gets calls of `misfit` for those.
+    pub fn check_methods(&mut self) {
+        self.parts.specializer.decoder.fits.is_checked = true;
+        self.parts.specializer.b.terms.is_lenient = true;
+    }
+
+    /// A witness with its trait, or `None` for any other term.
+    pub fn witness(&mut self, term: TermId) -> Option<(ItemId, Hidden)> {
+        let terms = &mut self.parts.specializer.b.terms;
+        let trait_id = trait_of(terms, term)?;
+        output::clear_output(terms);
+        output::write(terms, term);
+        let written = PackedFunction::new(&Function {
+            generics: output::generics(terms),
+            parameters: List::empty(),
+            result: Ty::Unit,
+            variables: List::empty(),
+            entry: Entry::Start,
+            body: Body::empty(),
+        });
+        let node = terms.known(term);
+        // A bundle's impl has the id of its trait.
+        let traits = (terms.items.item(node.payload) == trait_id).then(|| {
+            (0..node.arguments.len).map(|it| trait_of(terms, terms.known_argument(term, it))).collect()
+        });
+        Some((trait_id, Hidden { terms: written, traits }))
+    }
+
+    /// The static with the value that a function reads, if it is one that generic code reads a trait's constant with.
+    pub fn constant(&self, callee: TermId) -> Option<ItemId> {
+        let terms = &self.parts.specializer.b.terms;
+        let body = self.parts.lender.function(terms.items.item(terms.known(callee).payload))?.body?;
+        let reader = as_reader(&body.get())?;
+        let witness = constants::argument(terms, callee, reader.witness)?;
+        let wanted = Wanted { witness, trait_id: reader.trait_id, index: reader.index };
+        match constants::find(terms, wanted)? {
+            Held::Static(id) => Some(id),
+            Held::Number(_) => None,
+        }
     }
 
     /// The size and alignment of a type. A witness has none.

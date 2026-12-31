@@ -4,6 +4,10 @@
 
 mod data;
 mod foreign_calls;
+mod hidden;
+mod needs;
+mod openings;
+mod plain;
 mod runtime;
 mod slots;
 mod system_calls;
@@ -14,10 +18,14 @@ use flat::Backend;
 use image::{CODE, Image, Link, Place};
 use layout::{ItemMap, Layouts};
 use limits::CompilationConfig;
-use mir::PackedFunction;
+use hidden::Hidden;
+use needs::Needs;
+use mir::{AbortKind, BodyBuf, Entry, Function, Generics, List, PackedFunction, Statement, Ty};
 use object::{Code, Field, Symbol};
+use openings::Opened;
+use plain::{Which, plain};
 use specializer::terms::TermId;
-use specializer::{Declared, Defined, Hint, Library, Policy, Session, Shelf, Written};
+use specializer::{Declared, Defined, Hint, Library, Policy, Session, Shelf, Written, misfit};
 use std::collections::HashMap;
 use system_calls::SystemCalls;
 use x64_backend::Signatures;
@@ -25,6 +33,8 @@ use x64_backend::Signatures;
 /// More would hide the first ones.
 const MOST_PROBLEMS: usize = 40;
 const CODE_ALIGN: u32 = 16;
+/// Each finds types behind a `dyn` that only code for the ones before puts there.
+const MOST_BUILDS: usize = 16;
 
 /// The bytes of an executable that runs the `main` of the crate with this name, or what is wrong.
 pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
@@ -33,6 +43,47 @@ pub fn build(units: &[Unit], name: &str) -> Result<Vec<u8>, String> {
 
 /// The same, with how many times its size a function may have specialized, and the limits of its types.
 pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConfig) -> Result<Vec<u8>, String> {
+    let mut openers = Vec::new();
+    for unit in units {
+        for it in unit.functions() {
+            if openings::has_opening(&it.item().get().body) {
+                openers.push((it.id(), it.item()));
+            }
+        }
+    }
+    let mut functions = HashMap::new();
+    if !openers.is_empty() {
+        for unit in units {
+            for it in unit.functions() {
+                functions.insert(it.id(), it.item());
+            }
+        }
+    }
+    let (mut hidden, mut needs) = (Hidden::new(), Needs::new(functions));
+    for _ in 0..MOST_BUILDS {
+        let mut opened = HashMap::new();
+        for (id, function) in &openers {
+            if let Some(it) = openings::opened(*id, &function.get(), &mut needs, &mut hidden) {
+                opened.insert(*id, it);
+            }
+        }
+        let made = build_once(units, &opened, &mut hidden, name, fuel, limits)?;
+        if !hidden.is_lacking() {
+            return Ok(made);
+        }
+        hidden.restart();
+    }
+    Err(String::from("code that opens a `dyn` puts ever more types behind one"))
+}
+
+fn build_once(
+    units: &[Unit],
+    opened: &HashMap<ItemId, Opened>,
+    hidden: &mut Hidden,
+    name: &str,
+    fuel: u32,
+    limits: CompilationConfig,
+) -> Result<Vec<u8>, String> {
     let mut items = ItemMap::new(limits);
     let mut shelf = Shelf::new();
     let mut calls = SystemCalls::new();
@@ -47,10 +98,15 @@ pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConf
             let function = it.item().get();
             let is_generic = function.generics.parameter_count > 0;
             calls.note(function.body);
+            let opened = opened.get(&it.id());
+            if let Some((id, packed)) = opened.and_then(|it| it.generic.as_ref()) {
+                let (body, hint) = (Some(packed), Hint::Unmarked);
+                shelf.define(*id, Defined { name: it.name(), header: None, body, hint, is_generic: true });
+            }
             shelf.define(it.id(), Defined {
                 name: it.name(),
                 header: None,
-                body: Some(it.item()),
+                body: Some(opened.map_or(it.item(), |it| &it.function)),
                 hint: Hint::Unmarked,
                 is_generic,
             });
@@ -74,6 +130,7 @@ pub fn build_with(units: &[Unit], name: &str, fuel: u32, limits: CompilationConf
         calls,
         crossings,
         main,
+        hidden,
         backend: Backend::new(),
         image: Image::new(),
         places: HashMap::new(),
@@ -93,6 +150,7 @@ struct Program<'a> {
     calls: SystemCalls,
     crossings: foreign_calls::Crossings,
     main: ItemId,
+    hidden: &'a mut Hidden,
     backend: Backend,
     image: Image,
     /// By a symbol's key. One that has no place yet is in `pending`.
@@ -110,6 +168,9 @@ impl<'a> Program<'a> {
     fn finish(self, start: ItemId, fuel: u32) -> Result<Vec<u8>, String> {
         let mut it = self;
         let mut session = Session::new(ItemId::root("rattle-arm64"), it.library, Policy::new(fuel));
+        if it.hidden.is_any_known() {
+            session.check_methods();
+        }
         it.need(Symbol::Function(start), "Windows");
         while let Some((symbol, by)) = it.pending.pop() {
             if it.place_of(symbol).is_none() {
@@ -181,6 +242,9 @@ impl<'a> Program<'a> {
 
     fn define_function(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
         let Some(found) = self.library.function(id) else {
+            if self.hidden.open(id) || id == misfit() {
+                return self.define_unknown(session, id);
+            }
             // It may be an instance that was refused.
             if !self.problems.is_empty() { return }
             return self.define_foreign(id, by);
@@ -200,6 +264,21 @@ impl<'a> Program<'a> {
         if let Some(packed) = written {
             self.add_from_mir(session, id, name, &packed);
         }
+    }
+
+    /// For a table that code doesn't know, which the last build has none of, and for a method that doesn't fit.
+    fn define_unknown(&mut self, session: &mut Session<'a>, id: ItemId) {
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Abort(AbortKind::UserAbort));
+        let packed = PackedFunction::new(&Function {
+            generics: Generics { parameter_count: 0, terms: List::empty() },
+            parameters: List::new(&[Ty::RawPointer]),
+            result: Ty::Unit,
+            variables: List::empty(),
+            entry: Entry::Start,
+            body: body.as_body(),
+        });
+        self.add_from_mir(session, id, "an opening", &packed);
     }
 
     /// Compiles the functions that code so far calls with types of its own.
@@ -229,22 +308,42 @@ impl<'a> Program<'a> {
     }
 
     fn add_from_mir(&mut self, session: &mut Session<'a>, id: ItemId, name: &str, packed: &PackedFunction) {
+        if self.add_compiled(session, id, name, packed).is_ok() {
+            return;
+        }
+        let cause = self.backend.cause();
+        for which in [Which::Unknown, Which::All] {
+            let function = packed.get();
+            let mut from = self.items;
+            let Ok(layouts) = Layouts::new(&function.generics, &mut from) else { break };
+            if let Some(plain) = plain(&function, &layouts, which) {
+                if self.add_compiled(session, id, name, &plain).is_ok() {
+                    return;
+                }
+            }
+        }
+        self.refuse(name, cause.reason);
+    }
+
+    /// An error if the back end has no code for it.
+    fn add_compiled(
+        &mut self,
+        session: &mut Session<'a>,
+        id: ItemId,
+        name: &str,
+        packed: &PackedFunction,
+    ) -> Result<(), ()> {
         let function = packed.get();
         let mut from = self.items;
         let Ok(layouts) = Layouts::new(&function.generics, &mut from) else {
-            return self.refuse(name, "one of its types isn't there");
+            self.refuse(name, "one of its types isn't there");
+            return Ok(());
         };
-        match self.backend.compile(id, &function, &layouts, &Signatures::new()) {
-            Some(compiled) => {
-                self.add_code(Symbol::Function(id), &compiled.code, name);
-                let found = self.resolve(session, &function.generics, &compiled.slots, name);
-                self.add_slots(id, &found, name);
-            }
-            None => {
-                let cause = self.backend.cause();
-                self.refuse(name, cause.reason);
-            }
-        }
+        let compiled = self.backend.compile(id, &function, &layouts, &Signatures::new()).ok_or(())?;
+        self.add_code(Symbol::Function(id), &compiled.code, name);
+        let found = self.resolve(session, &function.generics, &compiled.slots, name);
+        self.add_slots(id, &found, name);
+        Ok(())
     }
 
     fn add_code(&mut self, symbol: Symbol, code: &Code, name: &str) {

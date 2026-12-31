@@ -1,0 +1,31 @@
+//! Code that opens a `dyn` and puts a type that nests one deeper behind the same `dyn`. The back end finds that type
+//! only when it has written the code for the one before, so it has to stop on its own.
+#![dialect(Rust)]
+
+trait Twin {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>);
+}
+
+struct End;
+
+struct More<T>(Option<Box<T>>);
+
+impl Twin for End {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>) { (1, Some(self)) }
+}
+
+impl<T> Twin for More<T> {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>) { (self.0.is_some() as u32, Some(self)) }
+}
+
+#[inline(never)]
+fn deeper(from: Box<dyn Twin>) -> Box<dyn Twin> {
+    let (_, it) = from.both();
+    Box::new(More(it))
+}
+
+fn main() {
+    let mut all: Box<dyn Twin> = Box::new(End);
+    for _ in 0..std::hint::black_box(3) { all = deeper(all); }
+    println!("{}", all.both().0);
+}

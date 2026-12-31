@@ -1,0 +1,8 @@
+c3 f3 h1 g40 e2 d40 b2 a1 = 622264
+b3 h3 g2 f1 e40 d1 c40 a2 = 655662
+a3 f3 h1 g40 e2 d2 c1 b40 = 721408
+d3 h3 g2 f1 e40 c2 b1 a40 = 959574
+y1 x1 t1 = 16
+y1 y2 x1 t1 y1 y2 x2 t2 = 141
+y1 y2 y3 x1 t1 y1 y2 y3 x2 t2 y1 y2 t3 x3 = 264
+y1 y2 y3 y40 x1 t1 y1 y2 y3 y40 x2 t2 y1 y2 t3 x3 y1 y2 y3 y40 x40 t40 = 50749

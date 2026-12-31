@@ -159,7 +159,13 @@ function Edit-Flat([string]$Flat) {
 '@
     # Generic code is never shared, so a call of a generic function is one of an instance by its descriptor.
     Edit-Text "$Flat/from_mir/callees.rt" 'Callee::Function(id, site(r, id, arguments))' 'Callee::Descriptor(site(r, id, arguments))'
-    Edit-Text "$Flat/reached.rt" 'it has no code for a use of a witness or of a type''s size' 'it upcasts a `dyn`, or moves out of one with `self: Box<Self>`, which this back end can''t'
+    Edit-Text "$Flat/reached.rt" 'it has no code for a use of a witness or of a type''s size' 'it opens a `dyn` too often, or has no code for a use of a table'
+    # No other generator takes over for a large value or frame either.
+    Edit-Text "$Flat/data.rt" "use limits::{MAX_FLAT_VALUE_BYTES, MAX_FLAT_PROMOTED_BYTES};`n" "use limits::MAX_FLAT_PROMOTED_BYTES;`n`nconst MAX_FLAT_VALUE_BYTES: u64 = 1 << 24;`n"
+    Edit-Text "$Flat/lib.rt" "use limits::{BUILDS_AFTER_UNROLLING, MAX_FLAT_FRAME_BYTES};`n" "use limits::BUILDS_AFTER_UNROLLING;`n`nconst MAX_FLAT_FRAME_BYTES: u32 = 1 << 26;`n"
+    Edit-Text "$Flat/reached.rt" "over 1 MiB" "over 16 MiB"
+    # An array of large elements may have none of them.
+    Edit-Text "$Flat/data/parts.rt" '    if are_few_words(l, ty, element) {' '    if ty.size == 0 || are_few_words(l, ty, element) {'
     # The emitter says if it has no code for something.
     Edit-Text "$Flat/reached.rt" "`"its code is too large`"" "`"it has an operation that this back end lacks, or its code is too large`""
     Edit-Text "$Flat/lib.rt" "            oldest: 0,`n" "            oldest: 0,`n            is_lacking: false,`n"
@@ -178,9 +184,38 @@ function Edit-Statics([string]$Crate) {
 # Lets the driver ask for what tables hold.
 function Edit-Specializer([string]$Crate) {
     Edit-Text "$Crate/session.rt" "mod run;`n" "mod closed;`nmod run;`n"
-    Edit-Text "$Crate/session.rt" "pub use written::Written;`n" "pub use closed::Members;`npub use written::Written;`n"
+    Edit-Text "$Crate/session.rt" "pub use written::Written;`n" "pub use closed::{Hidden, Members};`npub use written::Written;`n"
     Edit-Text "$Crate/terms.rt" "mod make;`n" "mod make;`npub(crate) mod members;`n"
-    Edit-Text "$Crate/lib.rt" 'pub use session::{Idle, Reason, Session, Written, causes};' 'pub use session::{Idle, Members, Reason, Session, Written, causes};'
+    Edit-Text "$Crate/lib.rt" 'pub use session::{Idle, Reason, Session, Written, causes};' 'pub use session::{Hidden, Idle, Members, Reason, Session, Written, causes};'
+    # Copies for what a `dyn` hides may call methods that don't fit.
+    Edit-Text "$Crate/lib.rt" "pub use graph::reads::Use;`n" "pub use graph::fits::misfit;`npub use graph::reads::Use;`n"
+    Edit-Text "$Crate/graph.rt" "mod exploring;`n" "mod exploring;`npub(crate) mod fits;`n"
+    Edit-Text "$Crate/graph/exploring.rt" '    add_edges(s, lender, template.sites, first);' @'
+    super::fits::check(s, lender, instance, template.sites, first);
+    add_edges(s, lender, template.sites, first);
+'@
+    Edit-Text "$Crate/terms.rt" "    output: output::Output,`n" "    output: output::Output,`n    /// Whether a witness may lack a part or a method.`n    pub(crate) is_lenient: bool,`n"
+    Edit-Text "$Crate/terms/make.rt" "            output: output::Output::new(),`n" "            output: output::Output::new(),`n            is_lenient: false,`n"
+    Edit-Text "$Crate/terms/evaluate.rt" @'
+    if term == NONE {
+        return Step::Done(NONE);
+    }
+    let entry = Wanted {
+'@ @'
+    if term == NONE {
+        let value = crate::graph::fits::absent(terms, witness, node.kind);
+        return Step::Done(close_call(terms, reducing, value));
+    }
+    let entry = Wanted {
+'@
+    Edit-Text "$Crate/decode.rt" '    pub sites: Table<(u32, u32)>,' "    pub sites: Table<(u32, u32)>,`n    pub fits: crate::graph::fits::Fits,"
+    Edit-Text "$Crate/decode.rt" '            sites: Table::new(),' "            sites: Table::new(),`n            fits: crate::graph::fits::Fits::new(),"
+    Edit-Text "$Crate/decode/actions.rt" '    add_site(d, callee);' @'
+    if !d.is_closed {
+        d.fits.note(b, d.sites.len(), callee, arguments.clone(), ty);
+    }
+    add_site(d, callee);
+'@
 }
 
 function Edit-Generator([string]$File) {
@@ -188,4 +223,6 @@ function Edit-Generator([string]$File) {
     Edit-Text $File "mod vectors;`n" "mod vectors;`nmod windows;`n"
     Edit-Text $File "pub use build::{Backend, Unbuilt, executable};`npub use check::{Sample, descent, interpret, is_tested, orderings, samples, save};`n" ''
     Edit-Text $File "pub use scopes::FIRST_SCOPE_SEED;`n" "pub use scopes::FIRST_SCOPE_SEED;`npub use windows::{expected, for_windows};`n"
+    # Its programs that open a `dyn` also do what the compiler never writes. These do both without that.
+    Edit-Text ($File -replace "lib\.rt$","generator.rt") "has_scopes: seed % 4 != 0 && seed >= FIRST_SCOPE_SEED && seed < FIRST_O3_SEED" "has_scopes: seed % 4 == 0 && seed >= 2_000_000_000"
 }

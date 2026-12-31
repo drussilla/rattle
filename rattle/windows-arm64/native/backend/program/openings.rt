@@ -1,0 +1,788 @@
+//! Writes the opening of a `dyn` as tests of its table's address.
+//!
+//! `WithWitness` has terms and variables of its own, which depend on the witness. The body around the statements that
+//! use those is written once. Such a statement gets a copy for each known witness, and the number of the one at hand
+//! picks the copy. So a body in which openings are inside of each other doesn't grow with each combination, unless a
+//! statement uses all of them. The function's own variables keep their numbers.
+//!
+//! The specializer checks if the methods that these copies call fit, which it can only do for the calls of generic
+//! code. So a function without parameters goes to one with a parameter that it doesn't use.
+
+use crate::hidden::Hidden;
+use crate::needs::Needs;
+use base::ItemId;
+use mir::{
+    AbortKind, AllStatements, Arm, ArmBuf, BinaryOp, Body, BodyBuf, Entry, Function, FunctionRef, GenericArg, Generics,
+    IntTy, Intrinsic, List, Local, Mask, Operand, PackedFunction, Place, Projection, Rvalue, Statement, Term, TermBuf,
+    TermIndex, Ty, VectorOp,
+};
+use std::cell::Cell;
+use std::collections::HashMap;
+
+/// How many copies of statements, types and variables one function gets at most.
+const MOST_COPIES: u32 = 1 << 16;
+const NUMBER: Ty = Ty::Int(IntTy::U32);
+
+pub fn has_opening(body: &Body<'_>) -> bool {
+    AllStatements::new(body.clone()).any(|it| matches!(it, Statement::WithWitness(..)))
+}
+
+/// What a function becomes.
+#[derive(Drop)]
+pub struct Opened {
+    pub function: PackedFunction,
+    /// The one that it calls, if that has its code.
+    pub generic: Option<(ItemId, PackedFunction)>,
+}
+
+/// `None` if a coroutine waits inside of an opening, or if it takes too many copies.
+pub fn opened(id: ItemId, function: &Function<'_>, needs: &mut Needs<'_>, hidden: &mut Hidden) -> Option<Opened> {
+    if function.generics.parameter_count > 0 {
+        let function = with_tests(function, function.generics.parameter_count, needs, hidden)?;
+        return Some(Opened { function, generic: None });
+    }
+    let (id, code) = (id.child("opened"), with_tests(function, 1, needs, hidden)?);
+    Some(Opened { function: calling(id, function), generic: Some((id, code)) })
+}
+
+/// A function of these types that only calls this one, with `()` for its parameter.
+fn calling(id: ItemId, function: &Function<'_>) -> PackedFunction {
+    let mut terms = TermBuf::new();
+    for it in function.generics.terms.clone() {
+        terms.push(&it);
+    }
+    let unit = terms.push(&Term::Type(Ty::Unit));
+    let count = function.parameters.len() as u32;
+    let arguments: Vec<Operand> = (0..count).map(|it| Operand::Copy(it)).collect();
+    let mut body = BodyBuf::new();
+    let given = [GenericArg::Known(unit)];
+    let callee = FunctionRef::Function(id, List::new(&given));
+    body.push(&Statement::Call(count, callee, List::new(&arguments)));
+    body.push(&Statement::Return(Operand::Copy(count)));
+    PackedFunction::new(&Function {
+        generics: Generics { parameter_count: 0, terms: terms.as_list() },
+        parameters: function.parameters.clone(),
+        result: function.result,
+        variables: List::new(&[function.result]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn with_tests(
+    function: &Function<'_>,
+    parameter_count: u32,
+    needs: &mut Needs<'_>,
+    hidden: &mut Hidden,
+) -> Option<PackedFunction> {
+    let first_local = function.parameters.len() as u32;
+    let mut writer = Writer {
+        needs,
+        hidden,
+        terms: TermBuf::new(),
+        next_term: parameter_count,
+        variables: Vec::new(),
+        first_local,
+        names: Names {
+            first_term: function.generics.parameter_count,
+            first_local: first_local + function.variables.len() as u32,
+            terms: Vec::new(),
+            locals: Vec::new(),
+            scopes: Vec::new(),
+            fixed: 0,
+            seen: Cell::new(0),
+        },
+        witnesses: HashMap::new(),
+        copies: 0,
+    };
+    for it in function.generics.terms.clone() {
+        let slot = writer.add_term(&it)?;
+        writer.names.terms.push(slot);
+    }
+    for ty in function.variables.clone() {
+        let ty = writer.names.ty(ty);
+        writer.variable(ty);
+    }
+    let body = writer.copy(function.body.clone())?;
+    let mut parameters = Vec::new();
+    for ty in function.parameters.clone() {
+        parameters.push(writer.names.ty(ty));
+    }
+    let mut room = Vec::new();
+    let entry = match &function.entry {
+        Entry::Start => Entry::Start,
+        Entry::Resume(place, local, count) => {
+            let place = Place { pointer: place.pointer, ty: place.ty, projections: place.projections.clone() };
+            Entry::Resume(writer.names.place(place, &mut room), *local, *count)
+        }
+    };
+    let result = writer.names.ty(function.result);
+    let Writer { terms, variables, .. } = writer;
+    Some(PackedFunction::new(&Function {
+        generics: Generics { parameter_count, terms: terms.as_list() },
+        parameters: List::new(&parameters),
+        result,
+        variables: List::new(&variables),
+        entry,
+        body: body.as_body(),
+    }))
+}
+
+#[derive(Drop)]
+struct Writer<'h, 'a> {
+    needs: &'h mut Needs<'a>,
+    hidden: &'h mut Hidden,
+    terms: TermBuf,
+    next_term: TermIndex,
+    variables: Vec<Ty>,
+    first_local: Local,
+    names: Names,
+    /// The term of each witness that the function has so far, by its trait and its index there.
+    witnesses: HashMap<(ItemId, usize), TermIndex>,
+    copies: u32,
+}
+
+/// The new numbers of terms and locals. All before these keep theirs.
+#[derive(Drop)]
+struct Names {
+    first_term: TermIndex,
+    first_local: Local,
+    terms: Vec<Slot>,
+    locals: Vec<Slot>,
+    /// The openings around here, the outermost first.
+    scopes: Vec<Scope>,
+    /// The scopes in which the code is for one witness only, as bits.
+    fixed: u32,
+    /// The scopes that anything looked up since the last reset depends on.
+    seen: Cell<u32>,
+}
+
+/// An opening, and the witness that `Names` are for now.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// It holds the number of the witness at hand while the program runs.
+    number: Local,
+    count: u32,
+    chosen: u32,
+}
+
+/// A term or a local, with a number for each combination of the witnesses that it depends on.
+#[derive(Drop)]
+struct Slot {
+    /// Scopes as bits.
+    on: u32,
+    numbers: Vec<u32>,
+}
+
+/// The lists of one statement.
+#[derive(Drop)]
+struct Room {
+    operands: Vec<Operand>,
+    arguments: Vec<GenericArg>,
+    projections: Vec<Projection>,
+}
+
+impl Room {
+    fn new() -> Room {
+        Room { operands: Vec::new(), arguments: Vec::new(), projections: Vec::new() }
+    }
+}
+
+/// Statements without bodies that depend on the same scopes.
+#[derive(Drop)]
+struct Run {
+    on: u32,
+    statements: BodyBuf,
+}
+
+impl<'h, 'a> Writer<'h, 'a> {
+    fn variable(&mut self, ty: Ty) -> Local {
+        self.variables.push(ty);
+        self.first_local + self.variables.len() as u32 - 1
+    }
+
+    /// Calls itself for nested bodies.
+    fn copy(&mut self, body: Body<'_>) -> Option<BodyBuf> {
+        let mut out = BodyBuf::new();
+        // Those whose copies aren't written yet.
+        let mut run = Run { on: 0, statements: BodyBuf::new() };
+        for statement in body {
+            if matches!(statement, Statement::Label(_)) && !self.names.scopes.is_empty() {
+                return None;
+            }
+            let on = self.depends(&statement);
+            if on != run.on || has_body(&statement) {
+                self.end_run(&mut run, &mut out)?;
+            }
+            if has_body(&statement) {
+                self.nested(statement, on, &mut out)?;
+            } else if on == 0 {
+                self.names.add(statement, &mut out);
+            } else {
+                run.on = on;
+                run.statements.push(&statement);
+            }
+        }
+        self.end_run(&mut run, &mut out)?;
+        Some(out)
+    }
+
+    fn end_run(&mut self, run: &mut Run, out: &mut BodyBuf) -> Option<()> {
+        let done = std::mem::replace(run, Run { on: 0, statements: BodyBuf::new() });
+        if done.on == 0 {
+            return Some(());
+        }
+        self.for_each(done.on, out, &mut |writer: &mut Self, out: &mut BodyBuf| {
+            for it in done.statements.as_body() {
+                writer.names.add(it, out);
+            }
+            Some(())
+        })
+    }
+
+    /// The scopes whose witness a statement depends on, apart from its bodies.
+    fn depends(&self, statement: &Statement<'_>) -> u32 {
+        self.names.seen.set(0);
+        match statement {
+            Statement::WithStorage(_, ty, _) => {
+                self.names.ty(*ty);
+            }
+            Statement::Cond(test, ..) | Statement::Switch(test, ..) | Statement::WithWitness(test, ..) => {
+                self.names.operand(*test);
+            }
+            Statement::Block(_) | Statement::Loop(_) => {}
+            flat => {
+                let mut own = BodyBuf::new();
+                own.push(flat);
+                for it in own.as_body() {
+                    self.names.add(it, &mut BodyBuf::new());
+                }
+            }
+        }
+        self.names.seen.get() & !self.names.fixed
+    }
+
+    /// Writes code that picks one of the copies that `write` gives for all combinations of these scopes' witnesses.
+    fn for_each<F: FnMut(&mut Self, &mut BodyBuf) -> Option<()>>(
+        &mut self,
+        on: u32,
+        out: &mut BodyBuf,
+        write: &mut F,
+    ) -> Option<()> {
+        if on == 0 {
+            if self.copies == MOST_COPIES {
+                return None;
+            }
+            self.copies += 1;
+            return write(self, out);
+        }
+        let at = on.trailing_zeros();
+        let (bit, scope) = (1 << at, self.names.scopes[at as usize]);
+        self.names.fixed |= bit;
+        let mut arms = ArmBuf::new();
+        let mut last = BodyBuf::new();
+        for index in 0..scope.count {
+            self.names.scopes[at as usize].chosen = index;
+            let mut inner = BodyBuf::new();
+            self.for_each(on & !bit, &mut inner, write)?;
+            if index + 1 < scope.count {
+                arms.push_arm(List::new(&[index as u128]), &mut inner);
+            } else {
+                last = inner;
+            }
+        }
+        self.names.scopes[at as usize] = scope;
+        self.names.fixed &= !bit;
+        if scope.count == 1 {
+            out.append(&mut last);
+        } else {
+            out.push_switch(Operand::Copy(scope.number), &mut arms, &mut last);
+        }
+        Some(())
+    }
+
+    fn nested(&mut self, statement: Statement<'_>, on: u32, out: &mut BodyBuf) -> Option<()> {
+        match statement {
+            Statement::WithStorage(local, ty, inner) if on != 0 => self.storage(local, ty, inner, on, out),
+            whole if on != 0 => {
+                // What it tests depends on them, so all of it does.
+                self.for_each(on, out, &mut |writer: &mut Self, out: &mut BodyBuf| {
+                    let mut copies = writer.copy_one(&whole)?;
+                    out.append(&mut copies);
+                    Some(())
+                })
+            }
+            single => {
+                let mut copy = self.copy_one(&single)?;
+                out.append(&mut copy);
+                Some(())
+            }
+        }
+    }
+
+    /// One that has bodies, for the witnesses at hand.
+    fn copy_one(&mut self, statement: &Statement<'_>) -> Option<BodyBuf> {
+        let mut out = BodyBuf::new();
+        match statement {
+            Statement::WithStorage(local, ty, inner) => {
+                let mut inner = self.copy(inner.clone())?;
+                out.push_storage(self.names.local(*local), self.names.ty(*ty), &mut inner);
+            }
+            Statement::Cond(test, on_true, on_false) => {
+                let mut on_true = self.copy(on_true.clone())?;
+                let mut on_false = self.copy(on_false.clone())?;
+                out.push_cond(self.names.operand(*test), &mut on_true, &mut on_false);
+            }
+            Statement::Switch(test, arms, otherwise) => {
+                let mut written = ArmBuf::new();
+                for arm in arms.clone() {
+                    let Arm { keys, body } = arm;
+                    let mut inner = self.copy(body)?;
+                    written.push_arm(keys, &mut inner);
+                }
+                let mut otherwise = self.copy(otherwise.clone())?;
+                out.push_switch(self.names.operand(*test), &mut written, &mut otherwise);
+            }
+            Statement::Block(inner) => {
+                let mut inner = self.copy(inner.clone())?;
+                out.push_block(&mut inner);
+            }
+            Statement::Loop(inner) => {
+                let mut inner = self.copy(inner.clone())?;
+                out.push_loop(&mut inner);
+            }
+            Statement::WithWitness(table, trait_id, terms, variables, inner) => {
+                let mut all = self.open(self.names.operand(*table), *trait_id, terms, variables, inner)?;
+                out.append(&mut all);
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// Each combination has memory of its own, and the local points to that of the one at hand.
+    fn storage(&mut self, local: Local, ty: Ty, inner: Body<'_>, on: u32, out: &mut BodyBuf) -> Option<()> {
+        let mut places = Vec::new();
+        let mut body = BodyBuf::new();
+        self.for_each(on, &mut body, &mut |writer: &mut Self, out: &mut BodyBuf| {
+            let own = writer.variable(Ty::RawPointer);
+            places.push((own, writer.names.ty(ty)));
+            out.push(&Statement::Assign(writer.names.local(local), Rvalue::Operand(Operand::Copy(own))));
+            Some(())
+        })?;
+        let mut inner = self.copy(inner)?;
+        body.append(&mut inner);
+        for (own, ty) in places.iter() {
+            let mut outer = BodyBuf::new();
+            outer.push_storage(*own, *ty, &mut body);
+            body = outer;
+        }
+        out.append(&mut body);
+        Some(())
+    }
+
+    /// The tests don't count as blocks, so jumps out of the body leave as many as before.
+    fn open(
+        &mut self,
+        table: Operand,
+        trait_id: ItemId,
+        own_terms: &List<'_, Term<'_>>,
+        own_variables: &List<'_, Ty>,
+        body: &Body<'_>,
+    ) -> Option<BodyBuf> {
+        if self.names.scopes.len() == 32 {
+            return None;
+        }
+        let (address, is_it, nothing) = (self.variable(Ty::RawPointer), self.variable(Ty::Bool), self.variable(Ty::Unit));
+        let number = self.variable(NUMBER);
+        let mut tests = BodyBuf::new();
+        let unknown = FunctionRef::Function(self.hidden.unknown(trait_id), List::empty());
+        // It takes the table, or this code might be all that is left of it, and nobody would find the witness.
+        tests.push(&Statement::Call(nothing, unknown, List::new(&[table])));
+        tests.push(&Statement::Abort(AbortKind::UserAbort));
+
+        // The witness has the number after all that the function has around here.
+        let whole = self.names.first_term + self.names.terms.len() as u32;
+        let mut wanted = Vec::new();
+        for (index, it) in own_terms.clone().enumerate() {
+            if let Term::Part(witness, part) = it && witness == whole {
+                if let Some(id) = self.needs.trait_of(body, whole + 1 + index as u32) {
+                    wanted.push((part, id));
+                }
+            }
+        }
+        let mut known = Vec::new();
+        for index in 0..self.hidden.witnesses(trait_id).len() {
+            let witness = &self.hidden.witnesses(trait_id)[index];
+            if !wanted.iter().any(|(part, id)| !witness.may_have(*part, *id)) {
+                known.push(self.witness(trait_id, index)?);
+            }
+        }
+        if known.is_empty() {
+            return Some(tests);
+        }
+        for index in (0..known.len()).rev() {
+            let mut on_true = BodyBuf::new();
+            on_true.push(&Statement::Assign(number, Rvalue::Operand(Operand::Constant(NUMBER, index as u64))));
+            let mut outer = BodyBuf::new();
+            outer.push(&Statement::Assign(address, Rvalue::TablePointer(known[index])));
+            let test = Rvalue::Binary(BinaryOp::Eq, Ty::RawPointer, table, Operand::Copy(address));
+            outer.push(&Statement::Assign(is_it, test));
+            outer.push_cond(Operand::Copy(is_it), &mut on_true, &mut tests);
+            tests = outer;
+        }
+
+        let (terms, locals) = (self.names.terms.len(), self.names.locals.len());
+        let bit = 1 << self.names.scopes.len() as u32;
+        self.names.scopes.push(Scope { number, count: known.len() as u32, chosen: 0 });
+        self.names.terms.push(Slot { on: bit, numbers: known });
+        for it in own_terms.clone() {
+            let slot = self.add_term(&it)?;
+            self.names.terms.push(slot);
+        }
+        for ty in own_variables.clone() {
+            self.names.seen.set(0);
+            self.names.ty(ty);
+            let slot = self.slot(&mut |writer: &mut Self| {
+                let ty = writer.names.ty(ty);
+                writer.variable(ty)
+            })?;
+            self.names.locals.push(slot);
+        }
+        let mut inside = self.copy(body.clone())?;
+        self.names.terms.truncate(terms);
+        self.names.locals.truncate(locals);
+        self.names.scopes.pop();
+        tests.append(&mut inside);
+        Some(tests)
+    }
+
+    /// The term of a known witness, which depends on nothing here.
+    fn witness(&mut self, trait_id: ItemId, index: usize) -> Option<TermIndex> {
+        if let Some(term) = self.witnesses.get(&(trait_id, index)) {
+            return Some(*term);
+        }
+        let witness = self.hidden.witnesses(trait_id)[index].terms.clone();
+        let mut own = Names {
+            first_term: 0,
+            first_local: 0,
+            terms: Vec::new(),
+            locals: Vec::new(),
+            scopes: Vec::new(),
+            fixed: 0,
+            seen: Cell::new(0),
+        };
+        for it in witness.get().generics.terms {
+            own.add_term(&it, &mut self.terms);
+            own.terms.push(Slot { on: 0, numbers: vec![self.next_term] });
+            self.next_term += 1;
+        }
+        let last = own.terms.last()?.numbers[0];
+        self.witnesses.insert((trait_id, index), last);
+        Some(last)
+    }
+
+    fn add_term(&mut self, term: &Term<'_>) -> Option<Slot> {
+        self.names.seen.set(0);
+        self.names.add_term(term, &mut TermBuf::new());
+        self.slot(&mut |writer: &mut Self| {
+            writer.names.add_term(term, &mut writer.terms);
+            writer.next_term += 1;
+            writer.next_term - 1
+        })
+    }
+
+    /// What `make` gives for each combination of the scopes that were just seen. These count as copies too.
+    fn slot(&mut self, make: &mut impl FnMut(&mut Self) -> u32) -> Option<Slot> {
+        let on = self.names.seen.get() & !self.names.fixed;
+        let count = self.names.combinations(on);
+        if on != 0 {
+            if count > (MOST_COPIES - self.copies) as usize {
+                return None;
+            }
+            self.copies += count as u32;
+        }
+        let before = self.names.scopes.clone();
+        let mut numbers = Vec::new();
+        for combination in 0..count {
+            self.names.choose(on, combination);
+            numbers.push(make(self));
+        }
+        self.names.scopes = before;
+        Some(Slot { on, numbers })
+    }
+}
+
+fn has_body(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::WithStorage(..) | Statement::Cond(..) | Statement::Switch(..) | Statement::Block(_) => true,
+        Statement::Loop(_) | Statement::WithWitness(..) => true,
+        _ => false,
+    }
+}
+
+impl Names {
+    fn combinations(&self, on: u32) -> usize {
+        let mut count = 1usize;
+        for (index, scope) in self.scopes.iter().enumerate() {
+            if on >> index as u32 & 1 == 1 {
+                count = count.saturating_mul(scope.count as usize);
+            }
+        }
+        count
+    }
+
+    /// The first scope's witness changes fastest.
+    fn choose(&mut self, on: u32, combination: usize) {
+        let mut rest = combination;
+        for (index, scope) in self.scopes.iter_mut().enumerate() {
+            if on >> index as u32 & 1 == 1 {
+                scope.chosen = (rest % scope.count as usize) as u32;
+                rest /= scope.count as usize;
+            }
+        }
+    }
+
+    fn number(&self, slot: &Slot) -> u32 {
+        if slot.on == 0 {
+            return slot.numbers[0];
+        }
+        self.seen.set(self.seen.get() | slot.on);
+        let (mut at, mut step) = (0, 1);
+        for (index, scope) in self.scopes.iter().enumerate() {
+            if slot.on >> index as u32 & 1 == 1 {
+                at += step * scope.chosen as usize;
+                step *= scope.count as usize;
+            }
+        }
+        slot.numbers[at]
+    }
+
+    fn term(&self, term: TermIndex) -> TermIndex {
+        if term < self.first_term { term } else { self.number(&self.terms[(term - self.first_term) as usize]) }
+    }
+
+    fn local(&self, local: Local) -> Local {
+        if local < self.first_local { local } else { self.number(&self.locals[(local - self.first_local) as usize]) }
+    }
+
+    fn add_term(&self, term: &Term<'_>, out: &mut TermBuf) {
+        let all = |terms: &List<'_, TermIndex>| -> Vec<TermIndex> { terms.clone().map(|it| self.term(it)).collect() };
+        match term {
+            Term::Type(ty) => out.push(&Term::Type(self.ty(*ty))),
+            Term::FixedArray(ty, length) => out.push(&Term::FixedArray(self.ty(*ty), *length)),
+            Term::FixedSimd(ty, lanes) => out.push(&Term::FixedSimd(self.ty(*ty), *lanes)),
+            Term::MaybeUninit(ty) => out.push(&Term::MaybeUninit(self.ty(*ty))),
+            Term::Named(id, arguments) => out.push(&Term::Named(*id, List::new(&all(arguments)))),
+            Term::Const(value) => out.push(&Term::Const(*value)),
+            Term::Array(ty, length) => out.push(&Term::Array(self.term(*ty), self.term(*length))),
+            Term::Simd(ty, lanes) => out.push(&Term::Simd(self.term(*ty), self.term(*lanes))),
+            Term::Impl(id, arguments) => out.push(&Term::Impl(*id, List::new(&all(arguments)))),
+            Term::Part(witness, index) => out.push(&Term::Part(self.term(*witness), *index)),
+            Term::Apply(family, arguments) => out.push(&Term::Apply(self.term(*family), List::new(&all(arguments)))),
+        };
+    }
+
+    fn ty(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Term(term) => Ty::Term(self.term(term)),
+            scalar => scalar,
+        }
+    }
+
+    fn operand(&self, operand: Operand) -> Operand {
+        match operand {
+            Operand::Copy(local) => Operand::Copy(self.local(local)),
+            Operand::Constant(ty, bits) => Operand::Constant(self.ty(ty), bits),
+            Operand::WideConstant(ty, bits) => Operand::WideConstant(self.ty(ty), bits),
+        }
+    }
+
+    fn argument(&self, argument: GenericArg) -> GenericArg {
+        match argument {
+            GenericArg::Known(term) => GenericArg::Known(self.term(term)),
+            GenericArg::FromTable(table) => GenericArg::FromTable(self.operand(table)),
+            GenericArg::TablePart(table, index) => GenericArg::TablePart(self.operand(table), index),
+        }
+    }
+
+    fn mask(&self, mask: Mask) -> Mask {
+        match mask {
+            Mask::TrueLanes(it) => Mask::TrueLanes(self.operand(it)),
+            Mask::TopBits(it) => Mask::TopBits(self.operand(it)),
+            Mask::SetBits(it) => Mask::SetBits(self.operand(it)),
+            Mask::FirstLanes(it) => Mask::FirstLanes(self.operand(it)),
+        }
+    }
+
+    fn operands<'a>(&self, operands: List<'a, Operand>, room: &'a mut Vec<Operand>) -> List<'a, Operand> {
+        for it in operands {
+            room.push(self.operand(it));
+        }
+        List::new(room)
+    }
+
+    fn arguments<'a>(&self, arguments: List<'a, GenericArg>, room: &'a mut Vec<GenericArg>) -> List<'a, GenericArg> {
+        for it in arguments {
+            room.push(self.argument(it));
+        }
+        List::new(room)
+    }
+
+    fn place<'a>(&self, place: Place<'a>, room: &'a mut Vec<Projection>) -> Place<'a> {
+        for it in place.projections {
+            room.push(match it {
+                Projection::Element(index) => Projection::Element(self.operand(index)),
+                Projection::Further(count) => Projection::Further(self.operand(count)),
+                other => other,
+            });
+        }
+        Place { pointer: self.operand(place.pointer), ty: self.ty(place.ty), projections: List::new(room) }
+    }
+
+    fn callee<'a>(&self, callee: FunctionRef<'a>, room: &'a mut Vec<GenericArg>) -> FunctionRef<'a> {
+        match callee {
+            FunctionRef::Function(id, arguments) => FunctionRef::Function(id, self.arguments(arguments, room)),
+            FunctionRef::Method(witness, trait_id, index, arguments) => {
+                FunctionRef::Method(self.argument(witness), trait_id, index, self.arguments(arguments, room))
+            }
+            FunctionRef::Indirect(pointer) => FunctionRef::Indirect(self.operand(pointer)),
+            FunctionRef::IndirectC(pointer) => FunctionRef::IndirectC(self.operand(pointer)),
+        }
+    }
+
+    /// For a statement without a body.
+    fn add(&self, statement: Statement<'_>, out: &mut BodyBuf) {
+        let mut room = Room::new();
+        let Room { operands, arguments, projections } = &mut room;
+        match statement {
+            Statement::Assign(local, value) => {
+                let value = self.rvalue(value, operands, arguments, projections);
+                out.push(&Statement::Assign(self.local(local), value));
+            }
+            Statement::Store(place, value) => {
+                out.push(&Statement::Store(self.place(place, projections), self.operand(value)));
+            }
+            Statement::Vector(local, op) => {
+                let op = self.vector(op, operands, arguments, projections);
+                out.push(&Statement::Vector(self.local(local), op));
+            }
+            Statement::Bulk(local, op, values) => {
+                out.push(&Statement::Bulk(self.local(local), op, self.operands(values, operands)));
+            }
+            Statement::Call(local, callee, values) => {
+                let (callee, values) = (self.callee(callee, arguments), self.operands(values, operands));
+                out.push(&Statement::Call(self.local(local), callee, values));
+            }
+            Statement::ReadConstant(local, witness, trait_id, index) => {
+                out.push(&Statement::ReadConstant(self.local(local), self.argument(witness), trait_id, index));
+            }
+            Statement::Return(value) => out.push(&Statement::Return(self.operand(value))),
+            // Jumps, labels and ends name nothing here.
+            other => out.push(&other),
+        }
+    }
+
+    fn rvalue<'a>(
+        &self,
+        value: Rvalue<'a>,
+        operands: &'a mut Vec<Operand>,
+        arguments: &'a mut Vec<GenericArg>,
+        projections: &'a mut Vec<Projection>,
+    ) -> Rvalue<'a> {
+        match value {
+            Rvalue::Operand(a) => Rvalue::Operand(self.operand(a)),
+            Rvalue::Unary(op, ty, a) => Rvalue::Unary(op, self.ty(ty), self.operand(a)),
+            Rvalue::Binary(op, ty, a, b) => Rvalue::Binary(op, self.ty(ty), self.operand(a), self.operand(b)),
+            Rvalue::MulAdd(mode, ty, a, b, c) => {
+                Rvalue::MulAdd(mode, self.ty(ty), self.operand(a), self.operand(b), self.operand(c))
+            }
+            Rvalue::Cast(from, to, a) => Rvalue::Cast(self.ty(from), self.ty(to), self.operand(a)),
+            Rvalue::TruncatingCast(from, to, a) => {
+                Rvalue::TruncatingCast(self.ty(from), self.ty(to), self.operand(a))
+            }
+            Rvalue::SaturatingCast(from, to, a) => {
+                Rvalue::SaturatingCast(self.ty(from), self.ty(to), self.operand(a))
+            }
+            Rvalue::BitCast(from, to, a) => Rvalue::BitCast(self.ty(from), self.ty(to), self.operand(a)),
+            Rvalue::RoundingCast(mode, from, to, a) => {
+                Rvalue::RoundingCast(mode, self.ty(from), self.ty(to), self.operand(a))
+            }
+            Rvalue::ChooseBits(format, a) => Rvalue::ChooseBits(format, self.operand(a)),
+            Rvalue::Construct(ty, variant, fields) => {
+                Rvalue::Construct(self.ty(ty), variant, self.operands(fields, operands))
+            }
+            Rvalue::Extract(a, variant, index) => Rvalue::Extract(self.operand(a), variant, index),
+            Rvalue::VariantOf(a) => Rvalue::VariantOf(self.operand(a)),
+            Rvalue::Load(place) => Rvalue::Load(self.place(place, projections)),
+            Rvalue::AddressOf(place) => Rvalue::AddressOf(self.place(place, projections)),
+            Rvalue::VariantAt(place) => Rvalue::VariantAt(self.place(place, projections)),
+            Rvalue::SizeOf(ty) => Rvalue::SizeOf(self.ty(ty)),
+            Rvalue::AlignOf(ty) => Rvalue::AlignOf(self.ty(ty)),
+            Rvalue::SizeFrom(table) => Rvalue::SizeFrom(self.argument(table)),
+            Rvalue::AlignFrom(table) => Rvalue::AlignFrom(self.argument(table)),
+            Rvalue::ConstValue(term) => Rvalue::ConstValue(self.term(term)),
+            Rvalue::IsSame(a, b) => Rvalue::IsSame(self.argument(a), self.argument(b)),
+            Rvalue::FunctionPointer(callee) => Rvalue::FunctionPointer(self.callee(callee, arguments)),
+            Rvalue::CFunctionPointer(id) => Rvalue::CFunctionPointer(id),
+            Rvalue::TablePointer(term) => Rvalue::TablePointer(self.term(term)),
+            Rvalue::StaticPointer(id) => Rvalue::StaticPointer(id),
+            Rvalue::ThreadLocalPointer(id) => Rvalue::ThreadLocalPointer(id),
+            Rvalue::Intrinsic(which, values) => {
+                Rvalue::Intrinsic(self.intrinsic(which), self.operands(values, operands))
+            }
+        }
+    }
+
+    fn intrinsic<'a>(&self, intrinsic: Intrinsic<'a>) -> Intrinsic<'a> {
+        match intrinsic {
+            Intrinsic::Wide(op, ty) => Intrinsic::Wide(op, self.ty(ty)),
+            Intrinsic::Select(ty) => Intrinsic::Select(self.ty(ty)),
+            Intrinsic::Repeat(ty) => Intrinsic::Repeat(self.ty(ty)),
+            Intrinsic::BlackBox(ty) => Intrinsic::BlackBox(self.ty(ty)),
+            Intrinsic::Transmute(from, to) => Intrinsic::Transmute(self.ty(from), self.ty(to)),
+            Intrinsic::AtomicLoad(ordering, ty) => Intrinsic::AtomicLoad(ordering, self.ty(ty)),
+            Intrinsic::AtomicStore(ordering, ty) => Intrinsic::AtomicStore(ordering, self.ty(ty)),
+            Intrinsic::Swap(ordering, ty) => Intrinsic::Swap(ordering, self.ty(ty)),
+            Intrinsic::CompareExchange(ordering, ty) => Intrinsic::CompareExchange(ordering, self.ty(ty)),
+            Intrinsic::Fetch(op, ordering, ty) => Intrinsic::Fetch(op, ordering, self.ty(ty)),
+            untyped => untyped,
+        }
+    }
+
+    fn vector<'a>(
+        &self,
+        op: VectorOp<'a>,
+        operands: &'a mut Vec<Operand>,
+        arguments: &'a mut Vec<GenericArg>,
+        projections: &'a mut Vec<Projection>,
+    ) -> VectorOp<'a> {
+        match op {
+            VectorOp::EachLane(value) => VectorOp::EachLane(self.rvalue(value, operands, arguments, projections)),
+            VectorOp::AllOnesIf(value) => VectorOp::AllOnesIf(self.rvalue(value, operands, arguments, projections)),
+            VectorOp::LaneIndices => VectorOp::LaneIndices,
+            VectorOp::Select(mask, a, b) => VectorOp::Select(self.mask(mask), self.operand(a), self.operand(b)),
+            VectorOp::Fold(op, a, b) => VectorOp::Fold(op, self.operand(a), self.operand(b)),
+            VectorOp::GetLane(a, b) => VectorOp::GetLane(self.operand(a), self.operand(b)),
+            VectorOp::SetLane(a, b, c) => VectorOp::SetLane(self.operand(a), self.operand(b), self.operand(c)),
+            VectorOp::Shuffle(a, b, lanes) => VectorOp::Shuffle(self.operand(a), self.operand(b), lanes),
+            VectorOp::ShuffleBy(a, b, c) => VectorOp::ShuffleBy(self.operand(a), self.operand(b), self.operand(c)),
+            VectorOp::Swizzle(size, a, b) => VectorOp::Swizzle(size, self.operand(a), self.operand(b)),
+            VectorOp::ToBools(mask) => VectorOp::ToBools(self.mask(mask)),
+            VectorOp::ToBitmask(a) => VectorOp::ToBitmask(self.operand(a)),
+            VectorOp::FromArray(a) => VectorOp::FromArray(self.operand(a)),
+            VectorOp::ToArray(a) => VectorOp::ToArray(self.operand(a)),
+            VectorOp::Reinterpret(a) => VectorOp::Reinterpret(self.operand(a)),
+            VectorOp::MaskedLoad(mask, a, b) => {
+                VectorOp::MaskedLoad(self.mask(mask), self.operand(a), self.operand(b))
+            }
+            VectorOp::Gather(mask, a, b) => VectorOp::Gather(self.mask(mask), self.operand(a), self.operand(b)),
+            VectorOp::MaskedStore(mask, a, b) => {
+                VectorOp::MaskedStore(self.mask(mask), self.operand(a), self.operand(b))
+            }
+            VectorOp::Scatter(mask, a, b) => VectorOp::Scatter(self.mask(mask), self.operand(a), self.operand(b)),
+            VectorOp::Sha256Rounds(a, b) => VectorOp::Sha256Rounds(self.operand(a), self.operand(b)),
+            VectorOp::Sha256Schedule(a) => VectorOp::Sha256Schedule(self.operand(a)),
+        }
+    }
+}

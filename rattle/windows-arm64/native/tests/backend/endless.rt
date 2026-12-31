@@ -1,0 +1,27 @@
+//! A `dyn` whose method puts a type that nests one deeper behind the same `dyn`. No executable has code for them all.
+#![dialect(Rust)]
+
+trait Step {
+    fn step(self: Box<Self>, left: u32) -> u32;
+}
+
+struct End;
+
+struct More<T>(T);
+
+impl Step for End {
+    fn step(self: Box<Self>, left: u32) -> u32 { left }
+}
+
+impl<T: Step + 'static> Step for More<T> {
+    fn step(self: Box<Self>, left: u32) -> u32 {
+        if left == 0 { return 0; }
+        let deeper: Box<dyn Step> = Box::new(More(*self));
+        deeper.step(left - 1)
+    }
+}
+
+fn main() {
+    let first: Box<dyn Step> = Box::new(More(End));
+    println!("{}", first.step(std::hint::black_box(3)));
+}

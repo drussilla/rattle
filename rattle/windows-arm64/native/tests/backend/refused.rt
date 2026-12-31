@@ -1,42 +1,36 @@
-//! What this back end refuses: a `dyn` that becomes one of its supertrait, and one that a method takes by value, a
-//! vector of over 128 bytes, and a pointer to a generic function that does what is refused.
+//! What this back end refuses: a value of over 16 MiB, variables that need over 64 MiB, and a pointer to a
+//! generic function that has one.
 #![dialect(Rust)]
 
-use std::simd::prelude::*;
+use std::hint::black_box;
 
-trait Low {
-    fn low(&self) -> u32;
-}
+struct Value([u8; 17 << 20]);
 
-trait High: Low {
-    fn high(self: Box<Self>) -> u32;
-}
-
-impl Low for u32 {
-    fn low(&self) -> u32 { *self }
-}
-
-impl High for u32 {
-    fn high(self: Box<Self>) -> u32 { *self + 1 }
+#[inline(never)]
+fn value(from: &Value, at: usize) -> u8 {
+    let mut own = Value(from.0);
+    own.0[at] = 1;
+    own.0[at + 1]
 }
 
 #[inline(never)]
-fn up(it: &dyn High) -> &dyn Low { it }
+fn room(at: usize) -> u8 {
+    let mut all = ([1u8; 15 << 20], [2u8; 1 << 10]);
+    let (mut a, mut b, mut c, mut d) = ([1u8; 15 << 20], [2u8; 15 << 20], [3u8; 15 << 20], [4u8; 15 << 20]);
+    black_box((&mut all, &mut a, &mut b, &mut c, &mut d)).0.0[at] = 2;
+    all.0[at] + a[at] + b[at] + c[at] + d[at]
+}
 
 #[inline(never)]
-fn eat(it: Box<dyn High>) -> u32 { it.high() }
-
-#[inline(never)]
-fn wide(it: &[u8; 32]) -> i64 { u8x32::from_array(*it).cast::<i64>().to_array()[7] }
-
-#[inline(never)]
-fn rise<T: High>(it: &T) -> u32 {
-    let high: &dyn High = it;
-    up(high).low() + { let low: &dyn Low = high; low.low() }
+fn hidden<T: Default>(at: usize) -> T {
+    let mut bytes = [1u8; 100 << 20];
+    black_box(&mut bytes)[at] = 2;
+    T::default()
 }
 
 fn main() {
-    let risen = std::hint::black_box(rise::<u32> as fn(&u32) -> u32);
-    let hidden = std::hint::black_box(wide as fn(&[u8; 32]) -> i64);
-    println!("{} {} {} {}", up(&5u32).low(), eat(Box::new(6u32)), hidden(&[1; 32]), risen(&4));
+    let pointer = black_box(hidden::<u32> as fn(usize) -> u32);
+    let given = black_box(None::<Box<Value>>);
+    if let Some(it) = given { println!("{}", value(&*it, 3)); }
+    println!("{} {}", room(4), pointer(5));
 }

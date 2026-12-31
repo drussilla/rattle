@@ -1,0 +1,122 @@
+//! What a `dyn` hides comes out: a `dyn` becomes one of its supertrait, a method takes itself by value, and a
+//! generic function gets the type.
+#![dialect(Rust)]
+
+use std::fmt::{self, Write};
+use std::future::Future;
+use std::hint::black_box;
+use std::pin::pin;
+use std::task::{Context, Waker};
+
+trait Low {
+    fn low(&self) -> u32;
+}
+
+trait Side {
+    fn side(&self) -> u32 { 100 }
+}
+
+trait High: Low + Side {
+    fn eat(self: Box<Self>) -> u32;
+    fn next(self: Box<Self>) -> Box<dyn High>;
+}
+
+impl Low for u8 { fn low(&self) -> u32 { *self as u32 } }
+impl Side for u8 {}
+impl High for u8 {
+    fn eat(self: Box<Self>) -> u32 { *self as u32 + 1 }
+    // Only this makes a table for pairs.
+    fn next(self: Box<Self>) -> Box<dyn High> { Box::new((*self, 7)) }
+}
+
+impl Low for (u8, u64) { fn low(&self) -> u32 { self.0 as u32 + self.1 as u32 } }
+impl Side for (u8, u64) { fn side(&self) -> u32 { 200 } }
+impl High for (u8, u64) {
+    fn eat(self: Box<Self>) -> u32 { self.1 as u32 * 10 }
+    fn next(self: Box<Self>) -> Box<dyn High> { Box::new(Empty) }
+}
+
+// It has no size, and is only behind a table that a pair makes.
+struct Empty;
+impl Low for Empty { fn low(&self) -> u32 { 0 } }
+impl Side for Empty { fn side(&self) -> u32 { 300 } }
+impl High for Empty {
+    fn eat(self: Box<Self>) -> u32 { 5 }
+    fn next(self: Box<Self>) -> Box<dyn High> { Box::new(Large([3; 40])) }
+}
+
+struct Large([u64; 40]);
+impl Low for Large { fn low(&self) -> u32 { self.0.iter().sum::<u64>() as u32 } }
+impl Side for Large {}
+impl High for Large {
+    fn eat(self: Box<Self>) -> u32 { self.0[39] as u32 }
+    fn next(self: Box<Self>) -> Box<dyn High> { self }
+}
+
+#[inline(never)]
+fn low(it: &dyn High) -> &dyn Low { it }
+
+#[inline(never)]
+fn side(it: Box<dyn High>) -> Box<dyn Side> { it }
+
+#[inline(never)]
+fn eat(it: Box<dyn High>) -> u32 { it.eat() }
+
+// Openings in a loop, which is left from inside of one.
+#[inline(never)]
+fn walk(first: Box<dyn High>, most: usize) -> (usize, u32) {
+    let (mut it, mut steps) = (first, 0);
+    loop {
+        if low(&*it).low() == 120 { return (steps, it.eat()); }
+        if steps == most { break; }
+        steps += 1;
+        it = it.next();
+    }
+    (steps, 1000 + it.eat())
+}
+
+// One trait with different arguments. Neither fits the other's method.
+trait Turns<T> {
+    fn turn(self: Box<Self>) -> T;
+}
+impl Turns<u8> for u16 { fn turn(self: Box<Self>) -> u8 { (*self >> 8) as u8 } }
+impl Turns<u8> for char { fn turn(self: Box<Self>) -> u8 { *self as u8 } }
+impl Turns<String> for u16 { fn turn(self: Box<Self>) -> String { format!("<{}>", self) } }
+impl Turns<[u64; 3]> for bool { fn turn(self: Box<Self>) -> [u64; 3] { [*self as u64; 3] } }
+
+#[inline(never)]
+fn turned<T>(it: Box<dyn Turns<T>>) -> T { it.turn() }
+
+// Functions that are called once are ones too.
+#[inline(never)]
+fn once<A, B>(it: Box<dyn FnOnce(A) -> B>, with: A) -> B { it(with) }
+
+struct Loud(&'static str);
+impl Drop for Loud { fn drop(&mut self) { println!("dropped {}", self.0); } }
+trait Names { fn name(self: Box<Self>) -> &'static str; }
+impl Names for Loud { fn name(self: Box<Self>) -> &'static str { self.0 } }
+
+// It comes to its end after a wait.
+async fn later(it: Box<dyn High>) -> u32 {
+    let first = low(&*it).low();
+    std::future::ready(()).await;
+    first + it.eat()
+}
+
+fn written(out: &mut dyn Write, value: u32) -> fmt::Result { fmt::write(out, format_args!("[{:>4}]", value)) }
+
+fn main() {
+    println!("{} {}", low(&black_box(5u8)).low(), low(&(1u8, 2u64)).low());
+    println!("{} {}", side(Box::new(5u8)).side(), side(Box::new((1u8, 2u64))).side());
+    println!("{} {}", eat(Box::new(6u8)), eat(Box::new((1u8, 9u64))));
+    for most in 0..4 { println!("{:?}", walk(Box::new(black_box(9u8)), most)); }
+    let words = (turned::<u8>(Box::new(0x4142u16)), turned::<u8>(Box::new('b')), turned::<String>(Box::new(7u16)));
+    println!("{:?} {:?}", words, turned::<[u64; 3]>(Box::new(true)));
+    let text = String::from("kept");
+    println!("{} {}", once(Box::new(move |more: &str| text + more), "!"), once(Box::new(|it: u64| it as f64 / 4.0), 10));
+    println!("named {}", (Box::new(Loud("a")) as Box<dyn Names>).name());
+    let future = pin!(later(Box::new((2u8, 3u64))));
+    println!("{:?}", future.poll(&mut Context::from_waker(Waker::noop())));
+    let mut out = String::new();
+    println!("{:?} {out}", written(&mut out, 42).is_ok());
+}

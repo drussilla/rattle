@@ -1,0 +1,256 @@
+//! Vectors of few and of many lanes, up to 512 bytes, and the operations that have no instruction of their own. Each
+//! has to give in each lane what the same one gives on numbers.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+use std::simd::num::*;
+use std::simd::prelude::*;
+use std::simd::{Select, StdFloat};
+
+fn number(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+    let word = *seed ^ *seed >> 29;
+    if word % 5 == 0 { u64::MAX << (word % 64) as u32 } else { word >> (word % 50) as u32 }
+}
+
+fn same<T: PartialEq + Copy + std::fmt::Debug, const N: usize>(name: &str, given: [T; N], wanted: [T; N]) -> u32 {
+    if given != wanted { println!("{name}: {given:?}, not {wanted:?}"); }
+    (given == wanted) as u32
+}
+
+macro_rules! integers {
+    ($($name:ident $t:ident $n:literal: $($to:ident)*;)*) => { $(
+        mod $name {
+            use super::*;
+            type V = Simd<$t, $n>;
+            type A = [$t; $n];
+
+            #[inline(never)]
+            fn arithmetic(x: &A, y: &A) -> [A; 6] {
+                let (a, b) = (V::from_array(*x), V::from_array(*y));
+                [(a + b).to_array(), (a - b).to_array(), (a * b).to_array(), (a & !b).to_array(),
+                    a.saturating_add(b).to_array(), a.saturating_sub(b).to_array()]
+            }
+
+            #[inline(never)]
+            fn shifts(x: &A, y: &A) -> [A; 2] {
+                let (a, b) = (V::from_array(*x), V::from_array(*y) & V::splat(7));
+                [(a << b).to_array(), (a >> b).to_array()]
+            }
+
+            #[inline(never)]
+            fn compared(x: &A, y: &A) -> [A; 4] {
+                let (a, b) = (V::from_array(*x), V::from_array(*y));
+                [a.simd_min(b).to_array(), a.simd_max(b).to_array(), a.simd_lt(b).select(a, V::splat(3)).to_array(),
+                    a.simd_ne(b).select(b, a).to_array()]
+            }
+
+            #[inline(never)]
+            fn folded(x: &A) -> [$t; 7] {
+                let a = V::from_array(*x);
+                [a.reduce_sum(), a.reduce_product(), a.reduce_and(), a.reduce_or(), a.reduce_xor(), a.reduce_min(), a.reduce_max()]
+            }
+
+            #[inline(never)]
+            fn moved(x: &A, y: &A) -> [A; 4] {
+                let (a, b) = (V::from_array(*x), V::from_array(*y));
+                let (low, high) = a.interleave(b);
+                [a.reverse().to_array(), low.to_array(), high.to_array(), a.rotate_elements_left::<1>().to_array()]
+            }
+
+            #[inline(never)]
+            fn picked(x: &A, y: &A, bits: u64) -> (A, u64) {
+                let (a, b) = (V::from_array(*x), V::from_array(*y));
+                let mask = <V as SimdPartialEq>::Mask::from_bitmask(bits);
+                (mask.select(a, b).to_array(), a.simd_gt(b).to_bitmask())
+            }
+
+            $(
+                #[inline(never)]
+                fn $to(x: &A) -> [$to; $n] { V::from_array(*x).cast::<$to>().to_array() }
+            )*
+
+            pub fn run(seed: &mut u64) {
+                let (mut right, mut all) = (0, 0);
+                for _ in 0..40 {
+                    let (mut x, mut y) = ([0 as $t; $n], [0 as $t; $n]);
+                    for i in 0..$n { x[i] = number(seed) as $t; y[i] = if number(seed) % 3 == 0 { x[i] } else { number(seed) as $t }; }
+                    let bits = number(seed);
+                    let each = |f: &dyn Fn(usize) -> $t| -> A { std::array::from_fn(|i| f(i)) };
+                    let mut check = |name: &str, given: A, wanted: A| { all += 1; right += same(name, given, wanted); };
+                    let given = arithmetic(&x, &y);
+                    check("add", given[0], each(&|i| x[i].wrapping_add(y[i])));
+                    check("sub", given[1], each(&|i| x[i].wrapping_sub(y[i])));
+                    check("mul", given[2], each(&|i| x[i].wrapping_mul(y[i])));
+                    check("and not", given[3], each(&|i| x[i] & !y[i]));
+                    check("saturating add", given[4], each(&|i| x[i].saturating_add(y[i])));
+                    check("saturating sub", given[5], each(&|i| x[i].saturating_sub(y[i])));
+                    let given = shifts(&x, &y);
+                    check("shl", given[0], each(&|i| x[i] << (y[i] & 7) as u32));
+                    check("shr", given[1], each(&|i| x[i] >> (y[i] & 7) as u32));
+                    let given = compared(&x, &y);
+                    check("min", given[0], each(&|i| x[i].min(y[i])));
+                    check("max", given[1], each(&|i| x[i].max(y[i])));
+                    check("lt", given[2], each(&|i| if x[i] < y[i] { x[i] } else { 3 }));
+                    check("ne", given[3], each(&|i| y[i]));
+                    let given = moved(&x, &y);
+                    check("reverse", given[0], each(&|i| x[$n - 1 - i]));
+                    check("low", given[1], each(&|i| if i % 2 == 0 { x[i / 2] } else { y[i / 2] }));
+                    check("high", given[2], each(&|i| if i % 2 == 0 { x[$n / 2 + i / 2] } else { y[$n / 2 + i / 2] }));
+                    check("rotated", given[3], each(&|i| x[(i + 1) % $n]));
+                    let (given, greater) = picked(&x, &y, bits);
+                    check("picked", given, each(&|i| if bits >> i as u32 & 1 == 1 { x[i] } else { y[i] }));
+                    let wanted = (0..$n).fold(0u64, |s, i| s | ((x[i] > y[i]) as u64) << i as u32);
+                    all += 2;
+                    right += same("bitmask", [greater], [wanted]);
+                    right += same("folds", folded(&x), [
+                        x.iter().fold(0, |s, it| s.wrapping_add(*it)), x.iter().fold(1, |s, it| s.wrapping_mul(*it)),
+                        x.iter().fold(!0, |s, it| s & *it), x.iter().fold(0, |s, it| s | *it),
+                        x.iter().fold(0, |s, it| s ^ *it), *x.iter().min().unwrap(), *x.iter().max().unwrap(),
+                    ]);
+                    $(
+                        all += 1;
+                        right += same(stringify!($to), $to(&x), std::array::from_fn::<$to, $n, _>(|i| x[i] as $to));
+                    )*
+                }
+                println!("{}: {} of {}", stringify!($name), right, all);
+            }
+        }
+    )* };
+}
+
+integers! {
+    u8x2 u8 2: i8 u16 i32 u64 f32 f64;
+    i16x2 i16 2: u8 u32 i64 f32 f64;
+    u8x4 u8 4: i16 u32 i64 f32 f64;
+    u8x32 u8 32: i16 u32 i64 f32 f64;
+    i8x64 i8 64: u8 i16 i32 u64 f32 f64;
+    u16x32 u16 32: i8 u32 i64 f32 f64;
+    i32x16 i32 16: u8 i16 u64 f32 f64;
+    u64x8 u64 8: i8 u16 i32 f32 f64;
+    i64x16 i64 16: u8 i16 u32 f32 f64;
+    i32x64 i32 64: u8 i16 u64 f32 f64;
+    u64x32 u64 32: i8 u16 i32 f32 f64;
+}
+
+macro_rules! floats {
+    ($($name:ident $t:ident $bits:ident $n:literal: $($to:ident)*;)*) => { $(
+        mod $name {
+            use super::*;
+            type V = Simd<$t, $n>;
+            type A = [$t; $n];
+
+            #[inline(never)]
+            fn computed(x: &A, y: &A) -> [A; 9] {
+                let (a, b) = (V::from_array(*x), V::from_array(*y));
+                [(a + b).to_array(), (a - b).to_array(), (a * b).to_array(), (a / b).to_array(), (-a).to_array(),
+                    a.abs().to_array(), a.abs().sqrt().to_array(), a.mul_add(b, V::splat(0.5)).to_array(),
+                    a.simd_lt(b).select(a, b).to_array()]
+            }
+
+            #[inline(never)]
+            fn whole(x: &A) -> [A; 4] {
+                let a = V::from_array(*x);
+                [a.floor().to_array(), a.ceil().to_array(), a.trunc().to_array(), a.round().to_array()]
+            }
+
+            #[inline(never)]
+            fn folded(x: &A) -> [$t; 2] {
+                let a = V::from_array(*x);
+                [a.reduce_sum(), a.reduce_product()]
+            }
+
+            $(
+                #[inline(never)]
+                fn $to(x: &A) -> [$to; $n] { V::from_array(*x).cast::<$to>().to_array() }
+            )*
+
+            pub fn run(seed: &mut u64) {
+                let (mut right, mut all) = (0, 0);
+                for _ in 0..40 {
+                    let x: A = std::array::from_fn(|_| number(seed) as i64 as $t / 256.0);
+                    let y: A = std::array::from_fn(|_| number(seed) as i32 as $t / 2.0);
+                    let mut check = |name: &str, given: A, wanted: &dyn Fn(usize) -> $t| {
+                        all += 1;
+                        right += same(name, given.map(|it| it.to_bits()), std::array::from_fn::<$bits, $n, _>(|i| wanted(i).to_bits()));
+                    };
+                    let given = computed(&x, &y);
+                    check("add", given[0], &|i| x[i] + y[i]);
+                    check("sub", given[1], &|i| x[i] - y[i]);
+                    check("mul", given[2], &|i| x[i] * y[i]);
+                    if y.iter().all(|it| *it != 0.0) { check("div", given[3], &|i| x[i] / y[i]); }
+                    check("neg", given[4], &|i| -x[i]);
+                    check("abs", given[5], &|i| x[i].abs());
+                    check("sqrt", given[6], &|i| x[i].abs().sqrt());
+                    check("mul add", given[7], &|i| x[i].mul_add(y[i], 0.5));
+                    check("less", given[8], &|i| if x[i] < y[i] { x[i] } else { y[i] });
+                    let given = whole(&x);
+                    check("floor", given[0], &|i| x[i].floor());
+                    check("ceil", given[1], &|i| x[i].ceil());
+                    check("trunc", given[2], &|i| x[i].trunc());
+                    check("round", given[3], &|i| x[i].round());
+                    // Whole numbers of few bits, for which the order of the sums and products doesn't matter.
+                    let small: A = std::array::from_fn(|i| (number(seed) % 1000) as $t);
+                    let twos: A = std::array::from_fn(|i| if number(seed) % 2 == 0 { 2.0 } else { 0.5 });
+                    all += 2;
+                    right += same("sum", [folded(&small)[0]], [small.iter().fold(0.0, |s, it| s + *it)]);
+                    right += same("product", [folded(&twos)[1]], [twos.iter().fold(1.0, |s, it| s * *it)]);
+                    $(
+                        all += 1;
+                        right += same(stringify!($to), $to(&x), std::array::from_fn::<$to, $n, _>(|i| x[i] as $to));
+                    )*
+                }
+                println!("{}: {} of {}", stringify!($name), right, all);
+            }
+        }
+    )* };
+}
+
+floats! {
+    f32x2 f32 u32 2: u8 i16 i32 u64 f64;
+    f32x16 f32 u32 16: i8 u16 u32 i64 f64;
+    f32x32 f32 u32 32: u8 i32 i64 f64;
+    f64x8 f64 u64 8: u8 i16 i32 u64 f32;
+    f64x32 f64 u64 32: u8 i32 u64 f32;
+}
+
+#[inline(never)]
+fn swizzled(table: &[u8; 16], at: &[u8; 16]) -> [u8; 16] {
+    u8x16::from_array(*table).swizzle_dyn(u8x16::from_array(*at)).to_array()
+}
+
+#[inline(never)]
+fn far(table: &[u8; 32], at: &[u8; 32]) -> [u8; 32] {
+    Simd::<u8, 32>::from_array(*table).swizzle_dyn(Simd::from_array(*at)).to_array()
+}
+
+fn main() {
+    let mut seed = black_box(11);
+    let s = &mut seed;
+    u8x2::run(s);
+    i16x2::run(s);
+    u8x4::run(s);
+    u8x32::run(s);
+    i8x64::run(s);
+    u16x32::run(s);
+    i32x16::run(s);
+    u64x8::run(s);
+    i64x16::run(s);
+    i32x64::run(s);
+    u64x32::run(s);
+    f32x2::run(s);
+    f32x16::run(s);
+    f32x32::run(s);
+    f64x8::run(s);
+    f64x32::run(s);
+    let mut right = 0;
+    for _ in 0..40 {
+        let table: [u8; 32] = std::array::from_fn(|_| number(s) as u8);
+        let at: [u8; 32] = std::array::from_fn(|_| if number(s) % 4 == 0 { number(s) as u8 } else { number(s) as u8 % 32 });
+        let half: [u8; 16] = std::array::from_fn(|i| table[i]);
+        let near: [u8; 16] = std::array::from_fn(|i| at[i]);
+        right += same("swizzle", swizzled(&half, &near), std::array::from_fn(|i| half.get(near[i] as usize).copied().unwrap_or(0)));
+        right += same("far", far(&table, &at), std::array::from_fn(|i| table.get(at[i] as usize).copied().unwrap_or(0)));
+    }
+    println!("swizzles: {right} of 80");
+}

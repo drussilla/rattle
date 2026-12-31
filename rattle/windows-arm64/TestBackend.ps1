@@ -121,9 +121,8 @@ function Build-Program([string]$Name) {
 # A program that needs what the back end lacks doesn't build, and the message names each function.
 function Test-Refused {
     $said = Get-Refusal 'refused'
-    $upcast = 'it upcasts a `dyn`, or moves out of one'
-    $reasons = @{ up=$upcast; eat=$upcast; wide='it has no code for one of its operations on vectors'
-        rise='it uses [^ ]*, which is only known for any type, since it opens or upcasts a `dyn`' }
+    $large = "a variable's type is over 16 MiB"
+    $reasons = @{ value=$large; hidden=$large; room='it misses a limit on liveness or on its frame' }
     foreach ($name in $reasons.Keys) {
         if ($said -cnotmatch "error: refused::$name[^ ]*: $($reasons[$name])") { throw "It says nothing of ${name}:`n$said" }
     }
@@ -138,6 +137,45 @@ function Get-Refusal([string]$Name) {
     if ($built) { throw "$Name was built." }
     if (Test-Path "$root/$Name/*.exe*") { throw "$Name left an executable." }
     [IO.File]::ReadAllText("$root/$Name.log")
+}
+
+# What no executable has code for, or not one of a sensible size, is refused in a moment.
+function Test-Endless {
+    $reasons = [ordered]@{ endless='endless::impl-Step-for-More-T::step: a method behind its `dyn` is too deep'
+        deeper='code that opens a `dyn` puts ever more types behind one'
+        crowded='crowded::crowd: it opens a `dyn` too often' }
+    foreach ($name in $reasons.Keys) {
+        $said = Get-Refusal $name
+        if (!$said.Contains($reasons[$name])) { throw "It says of ${name}:`n$said" }
+    }
+    'types that nest without end, and too many of them, are refused'
+}
+
+# Programs of upstream that need what its quick generator declines. Those without a file print nothing.
+function Test-Upstream {
+    $programs = 'arrays/filled/src/main','dialect/dyn_bindings/src/main','dialect/raw_writes/src/main','language/plain_drops/bounds',
+        'language/plain_drops/projected','language/hidden/copied/src/main','language/hidden/copy_brings_drop/src/main',
+        'language/hidden/families/src/main','language/hidden/held/src/main','language/hidden/stores/src/main','library/formatting/arguments/forwarding','library/simd/faithful','library/simd/integers',
+        'library/slots/large_elements','library/traits/constants','library/trees/long_lawful_array'
+    $upstream = "$PSScriptRoot/../tests"
+    [void][IO.Directory]::CreateDirectory("$root/upstream")
+    $wrong = $programs | ForEach-Object -ThrottleLimit 4 -Parallel {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $program = $_
+        $folder = "$using:root/upstream/$($_ -replace '/', '-')"
+        try {
+            $source = Get-Item "$using:upstream/$_.r[st]"
+            $built = & "$using:PSScriptRoot/BuildNative.ps1" $source.FullName -Compiler $using:Compiler -BackEnd $using:BackEnd -Directory $folder 6>"$folder.log"
+        } catch { return "$program isn't built: $([IO.File]::ReadAllText("$folder.log"))" }
+        $said = (@(& $built.Executable 2>"$folder.err") | ForEach-Object { "$_`n" }) -join ''
+        if ($LASTEXITCODE -ne 0) { return "$_ returned ${LASTEXITCODE}: $([IO.File]::ReadAllText("$folder.err"))" }
+        $files = "$_.stdout", "$(Split-Path (Split-Path $_))/stdout", "$(Split-Path (Split-Path $_))/expected.txt" | ForEach-Object { "$using:upstream/$_" }
+        $file = $files | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+        $wanted = if ($file) { [IO.File]::ReadAllText($file).Replace("`r", '') } else { '' }
+        if ($said -cne $wanted) { "$_ printed`n$said" }
+    }
+    if ($wrong) { throw ($wrong -join "`n") }
+    "$($programs.Count) are right"
 }
 
 function Test-Huge {
@@ -226,8 +264,11 @@ function Test-Generated {
         $PSNativeCommandUseErrorActionPreference = $false
         $program, $folder = $using:built.Executable, $using:folder
         $mir = "$using:root/generated/mir"
-        $said = @(& $program $folder (1000000000 + 80 * $_) 80 "$mir/core.mir" "$mir/os.mir" 2>&1 | ForEach-Object { "$_" })
-        if ($LASTEXITCODE -ne 0) { "FAILED: it returned $LASTEXITCODE after: $($said | Select-Object -Last 1)" }
+        # A quarter of the second ones open `dyn`s, up to three inside of each other. Many of those have what is refused.
+        $said = foreach ($range in @((1000000000 + 80 * $_), 80), @((2000000000 + 40 * $_), 40)) {
+            & $program $folder $range[0] $range[1] "$mir/core.mir" "$mir/os.mir" 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { "FAILED: it returned $LASTEXITCODE for the programs from $($range[0])" }
+        }
         foreach ($line in $said) {
             $seed, $what = $line -split ' ', 2
             if ($what -cne 'built') { $line; continue }
@@ -247,16 +288,16 @@ function Test-Generated {
     }
     $wrong, $same = @($made -cmatch '^FAILED|interpreter$'), @($made -ceq 'same').Count
     if ($wrong) { throw "$($wrong.Count) differ:`n$($wrong | Select-Object -First 20 | Join-String -Separator "`n")" }
-    if ($same -lt 290) { throw "Only $same of 320 were built:`n$($made -cne 'same' | Select-Object -First 20 | Join-String -Separator "`n")" }
-    "$same of 320 programs do what the interpreter says, and the others are refused"
+    if ($same -lt 415) { throw "Only $same of 480 were built:`n$($made -cne 'same' | Select-Object -First 20 | Join-String -Separator "`n")" }
+    "$same of 480 programs do what the interpreter says, and the others are refused"
 }
 
 if (!$BackEnd) { $BackEnd = Get-BackEnd $Compiler }
 $BackEnd = (Resolve-Path -LiteralPath $BackEnd).Path
 
 $all = [ordered]@{ instructions = { Test-Instructions }; executable = { Test-Executable }; operations = { Test-Operations }
-    refused = { Test-Refused }; huge = { Test-Huge }; fresh = { Test-Fresh }; aborts = { Test-Aborts }; generated = { Test-Generated } }
-foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads','vectors') { $all[$name] = { Test-Program $name } }
+    refused = { Test-Refused }; endless = { Test-Endless }; upstream = { Test-Upstream }; huge = { Test-Huge }; fresh = { Test-Fresh }; aborts = { Test-Aborts }; generated = { Test-Generated } }
+foreach ($name in 'hello','integers','memory','pressure','large','statics','tables','calls','floats','long','atomics','threads','vectors','lanes','openings','nested','constants') { $all[$name] = { Test-Program $name } }
 if (!$Only) { $Only = @($all.Keys) }
 [void][IO.Directory]::CreateDirectory($root)
 $failed = 0

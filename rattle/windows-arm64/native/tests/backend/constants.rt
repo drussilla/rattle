@@ -1,0 +1,61 @@
+//! Constants of traits that aren't one word, through generic code. In the Rust dialect these are read in another way.
+
+use std::fmt::Debug;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Point { x: i32, name: &'static str }
+
+trait Facts {
+    const WIDE: u128;
+    const PAIR: (u8, u32);
+    const TABLE: [u16; 3];
+    const NAME: &'static str;
+    const POINT: Option<Point>;
+    const UNIT: () = ();
+    const STEP: fn(u32) -> u32;
+    const LONG: [u64; 20];
+}
+
+fn up(it: u32) -> u32 { it + 1 }
+fn down(it: u32) -> u32 { it - 1 }
+
+struct A;
+struct B<T>(T);
+
+impl Facts for A {
+    const WIDE: u128 = 1 << 100;
+    const PAIR: (u8, u32) = (1, 2);
+    const TABLE: [u16; 3] = [4, 5, 6];
+    const NAME: &'static str = "a";
+    const POINT: Option<Point> = Some(Point { x: -4, name: "p" });
+    const STEP: fn(u32) -> u32 = up;
+    const LONG: [u64; 20] = [9; 20];
+}
+
+// Some of these are those of its argument.
+impl<T: Facts> Facts for B<T> {
+    const WIDE: u128 = 3;
+    const PAIR: (u8, u32) = T::PAIR;
+    const TABLE: [u16; 3] = [7, 8, 9];
+    const NAME: &'static str = "";
+    const POINT: Option<Point> = None;
+    const STEP: fn(u32) -> u32 = down;
+    const LONG: [u64; 20] = T::LONG;
+}
+
+#[inline(never)]
+fn show<T: Facts>() {
+    println!("{} {:?} {:?} {:?} {:?} {:?}", T::WIDE, T::PAIR, T::TABLE, T::NAME, T::POINT, T::UNIT);
+    println!("{} {}", (T::STEP)(10), T::LONG.iter().sum::<u64>());
+}
+
+#[inline(never)]
+fn second<T: Facts>(by: fn() -> &'static str) -> u8 { by().len() as u8 + T::PAIR.0 }
+
+fn name<T: Facts>() -> &'static str { T::NAME }
+
+fn main() {
+    show::<A>();
+    show::<B<A>>();
+    println!("{} {}", second::<A>(name::<A>), second::<B<B<A>>>(name::<B<A>>));
+}

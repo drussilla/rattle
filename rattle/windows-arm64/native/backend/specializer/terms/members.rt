@@ -2,6 +2,8 @@
 
 use crate::table::NONE;
 use crate::terms::{Kind, TermId, Terms, intern, make, recipes};
+use base::ItemId;
+use mir::Declaration;
 
 /// `None` if an argument has no value.
 #[never_panics]
@@ -22,4 +24,14 @@ pub(crate) fn counts(terms: &mut Terms<'_>, witness: TermId) -> Option<(u32, u32
     }
     let recipe = recipes::recipe(terms, witness)?;
     Some((recipe.first.len, recipe.second.len))
+}
+
+/// The trait of a witness, or `None` for any other term.
+pub(crate) fn trait_of(terms: &Terms<'_>, witness: TermId) -> Option<ItemId> {
+    let node = terms.known(witness);
+    let Kind::Impl = node.kind else { return None };
+    match terms.noted.library.item(terms.items.item(node.payload))?.declaration() {
+        Declaration::Impl(it) => Some(it.trait_id),
+        _ => None,
+    }
 }

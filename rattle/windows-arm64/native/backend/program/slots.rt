@@ -5,8 +5,10 @@
 
 use crate::Program;
 use base::ItemId;
-use image::{CONSTANTS, Place};
-use mir::{Generics, TermIndex};
+use image::CONSTANTS;
+use mir::{
+    BodyBuf, Declaration, Entry, Function, Generics, List, Operand, PackedFunction, Place, Rvalue, Statement, TermIndex, Ty,
+};
 use object::Symbol;
 use specializer::Session;
 use specializer::terms::TermId;
@@ -69,9 +71,38 @@ impl<'a> Program<'a> {
     }
 
     fn descriptor_of(&mut self, session: &mut Session<'a>, callee: TermId) -> Option<(Symbol, u64)> {
-        let id = session.request(callee)?;
+        let id = match session.request(callee) {
+            Some(id) => id,
+            None => self.define_reader(session, callee)?,
+        };
         self.callees.insert(id, callee);
         Some((Symbol::Descriptors(id), PAST_CODE))
+    }
+
+    /// The specializer only reads a trait's constant if it fits in a word. This one loads it, and has the id of its
+    /// static.
+    fn define_reader(&mut self, session: &mut Session<'a>, callee: TermId) -> Option<ItemId> {
+        let id = session.constant(callee)?;
+        let found = self.library.declaration(id)?;
+        let Declaration::Static(item) = found.declaration.get() else { return None };
+        if self.place_of(Symbol::Function(id)).is_some() {
+            return Some(id);
+        }
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Assign(1, Rvalue::StaticPointer(id)));
+        let place = Place { pointer: Operand::Copy(1), ty: item.ty, projections: List::empty() };
+        body.push(&Statement::Assign(0, Rvalue::Load(place)));
+        body.push(&Statement::Return(Operand::Copy(0)));
+        let packed = PackedFunction::new(&Function {
+            generics: Generics { parameter_count: 0, terms: item.terms.clone() },
+            parameters: List::empty(),
+            result: item.ty,
+            variables: List::new(&[item.ty, Ty::RawPointer]),
+            entry: Entry::Start,
+            body: body.as_body(),
+        });
+        self.add_from_mir(session, id, found.name.as_str(), &packed);
+        Some(id)
     }
 
     /// The function's slots, as a list of addresses.
@@ -82,11 +113,11 @@ impl<'a> Program<'a> {
         let place = self.image.reserve(CONSTANTS, 8 * found.len() as u64, 8);
         self.set_place(Symbol::Shortcut(owner), place);
         for index in 0..found.len() {
-            self.point(Place { offset: place.offset + 8 * index as u32, ..place }, found[index], name);
+            self.point(image::Place { offset: place.offset + 8 * index as u32, ..place }, found[index], name);
         }
     }
 
-    pub fn point(&mut self, at: Place, target: (Symbol, u64), name: &str) {
+    pub fn point(&mut self, at: image::Place, target: (Symbol, u64), name: &str) {
         self.pointers.push((at, target.0, target.1));
         self.need(target.0, name);
     }
@@ -94,31 +125,34 @@ impl<'a> Program<'a> {
     pub fn define_table(&mut self, session: &mut Session<'a>, id: ItemId, by: &str) {
         let term = id.to_bits() as TermId;
         if let Some(members) = session.members(term) {
+            if let Some((trait_id, witness)) = session.witness(term) {
+                self.hidden.add(trait_id, witness);
+            }
             let below = 8 * members.methods.len() as u32;
             let size = below as u64 + 8 + 8 * members.parts.len() as u64;
             let start = self.image.reserve(CONSTANTS, size, 8);
-            let place = Place { offset: start.offset + below, ..start };
+            let place = image::Place { offset: start.offset + below, ..start };
             self.set_place(table(term), place);
             self.point(place, (table(term), 0), by);
             for index in 0..members.methods.len() {
                 let Some(callee) = members.methods[index] else { continue };
                 match self.descriptor_of(session, callee) {
                     Some(target) => {
-                        self.point(Place { offset: place.offset - 8 * (index as u32 + 1), ..place }, target, by)
+                        self.point(image::Place { offset: place.offset - 8 * (index as u32 + 1), ..place }, target, by)
                     }
                     None => self.refuse(by, "a method behind its `dyn` is too deep, or has a type without a layout"),
                 }
             }
             for index in 0..members.parts.len() {
                 let Some(part) = members.parts[index] else { continue };
-                self.point(Place { offset: place.offset + 8 * (index as u32 + 1), ..place }, (table(part), 0), by);
+                self.point(image::Place { offset: place.offset + 8 * (index as u32 + 1), ..place }, (table(part), 0), by);
             }
         } else if let Some((size, align)) = session.layout(term) {
             let mut bytes = [0u8; 16];
             bytes[..8].copy_from_slice(&(align.trailing_zeros() as u64).to_le_bytes());
             bytes[8..].copy_from_slice(&size.to_le_bytes());
             let start = self.image.add(CONSTANTS, &bytes, 8);
-            self.set_place(table(term), Place { offset: start.offset + 16, ..start });
+            self.set_place(table(term), image::Place { offset: start.offset + 16, ..start });
         } else {
             self.refuse(by, "it needs the table of something that has none");
         }

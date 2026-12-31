@@ -1,0 +1,455 @@
+//! Writes operations on vectors as loops over their lanes, for a function whose operations the back end has no code
+//! for.
+//!
+//! A vector turns into an array and back without any work. Each one that an operation reads goes to memory as an
+//! array, and so does its result, which takes any count of lanes. What each lane gives is what `denotation/vectors.rt`
+//! of the interpreter says. Only the operations that the compiler writes are here, which are fewer than MIR has.
+
+use layout::{Kind, Layouts};
+use mir::{
+    AllStatements, Arm, ArmBuf, BinaryOp, Body, BodyBuf, Entry, Function, Generics, IntTy, List, Local, Mask, Mode,
+    Operand, PackedFunction, Place, Projection, Rvalue, Statement, Term, TermBuf, TermIndex, Ty, UnaryOp, VectorOp,
+};
+
+/// Which operations to write as loops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// Those that the back end never takes from MIR.
+    Unknown,
+    All,
+}
+
+/// `None` if there is nothing to write in another way.
+pub fn plain(function: &Function<'_>, layouts: &Layouts<'_>, which: Which) -> Option<PackedFunction> {
+    if !AllStatements::new(function.body.clone()).any(|it| is_wanted(&it, which)) {
+        return None;
+    }
+    let first_local = function.parameters.len() as u32;
+    let mut terms = TermBuf::new();
+    let mut next_term = function.generics.parameter_count;
+    for it in function.generics.terms.clone() {
+        terms.push(&it);
+        next_term += 1;
+    }
+    let mut types: Vec<Ty> = function.parameters.clone().collect();
+    types.extend(function.variables.clone());
+    let mut writer = Writer { layouts, which, terms, next_term, arrays: Vec::new(), types };
+    let body = writer.copy(function.body.clone())?;
+    let entry = match &function.entry {
+        Entry::Start => Entry::Start,
+        Entry::Resume(place, local, count) => {
+            let place = Place { pointer: place.pointer, ty: place.ty, projections: place.projections.clone() };
+            Entry::Resume(place, *local, *count)
+        }
+    };
+    let Writer { terms, types, .. } = writer;
+    Some(PackedFunction::new(&Function {
+        generics: Generics { parameter_count: function.generics.parameter_count, terms: terms.as_list() },
+        parameters: function.parameters.clone(),
+        result: function.result,
+        variables: List::new(&types[first_local as usize..]),
+        entry,
+        body: body.as_body(),
+    }))
+}
+
+fn is_wanted(statement: &Statement<'_>, which: Which) -> bool {
+    let Statement::Vector(_, op) = statement else { return false };
+    match op {
+        VectorOp::FromArray(_) | VectorOp::ToArray(_) | VectorOp::Reinterpret(_) => false,
+        VectorOp::EachLane(Rvalue::Operand(_)) | VectorOp::EachLane(Rvalue::Unary(UnaryOp::Not, ..)) => {
+            which == Which::All
+        }
+        VectorOp::EachLane(Rvalue::Binary(..)) | VectorOp::AllOnesIf(Rvalue::Binary(..)) => which == Which::All,
+        VectorOp::ToBitmask(_) | VectorOp::Select(Mask::TopBits(_), ..) => which == Which::All,
+        _ => true,
+    }
+}
+
+#[derive(Drop)]
+struct Writer<'a> {
+    layouts: &'a Layouts<'a>,
+    which: Which,
+    terms: TermBuf,
+    next_term: TermIndex,
+    /// The terms added so far.
+    arrays: Vec<(Lanes, TermIndex)>,
+    /// Of all locals.
+    types: Vec<Ty>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Lanes {
+    ty: Ty,
+    count: u64,
+}
+
+/// What an operation reads.
+#[derive(Clone, Copy)]
+enum Source {
+    /// It has the same value in each lane.
+    Same(Operand),
+    Stored(Array),
+}
+
+#[derive(Clone, Copy)]
+struct Array {
+    pointer: Local,
+    ty: Ty,
+    lanes: Lanes,
+}
+
+/// One operation's statements, which run with memory for these arrays.
+#[derive(Drop)]
+struct Steps {
+    arrays: Vec<Array>,
+    body: BodyBuf,
+}
+
+fn index(value: u64) -> Operand {
+    Operand::Constant(Ty::Usize, value)
+}
+
+fn assign(out: &mut BodyBuf, local: Local, value: Rvalue<'_>) -> Operand {
+    out.push(&Statement::Assign(local, value));
+    Operand::Copy(local)
+}
+
+fn store(out: &mut BodyBuf, to: Array, at: Operand, value: Operand) {
+    let projections = [Projection::Element(at)];
+    let place = Place { pointer: Operand::Copy(to.pointer), ty: to.ty, projections: List::new(&projections) };
+    out.push(&Statement::Store(place, value));
+}
+
+fn bits_of(ty: Ty) -> Option<u32> {
+    match ty {
+        Ty::Int(it) => Some(it.width()),
+        Ty::Usize | Ty::Isize => Some(64),
+        _ => None,
+    }
+}
+
+impl<'a> Writer<'a> {
+    /// Calls itself for nested bodies.
+    fn copy(&mut self, body: Body<'_>) -> Option<BodyBuf> {
+        let mut out = BodyBuf::new();
+        for statement in body {
+            if is_wanted(&statement, self.which) {
+                let Statement::Vector(local, op) = statement else { return None };
+                self.write(local, op, &mut out)?;
+                continue;
+            }
+            match statement {
+                Statement::WithStorage(local, ty, inner) => {
+                    let mut inner = self.copy(inner)?;
+                    out.push_storage(local, ty, &mut inner);
+                }
+                Statement::Cond(test, on_true, on_false) => {
+                    let mut on_true = self.copy(on_true)?;
+                    let mut on_false = self.copy(on_false)?;
+                    out.push_cond(test, &mut on_true, &mut on_false);
+                }
+                Statement::Switch(test, arms, otherwise) => {
+                    let mut written = ArmBuf::new();
+                    for arm in arms {
+                        let Arm { keys, body } = arm;
+                        let mut inner = self.copy(body)?;
+                        written.push_arm(keys, &mut inner);
+                    }
+                    let mut otherwise = self.copy(otherwise)?;
+                    out.push_switch(test, &mut written, &mut otherwise);
+                }
+                Statement::Block(inner) => {
+                    let mut inner = self.copy(inner)?;
+                    out.push_block(&mut inner);
+                }
+                Statement::Loop(inner) => {
+                    let mut inner = self.copy(inner)?;
+                    out.push_loop(&mut inner);
+                }
+                // Its locals would come after those of the function, where the new ones are.
+                Statement::WithWitness(..) => return None,
+                flat => out.push(&flat),
+            }
+        }
+        Some(out)
+    }
+
+    fn local(&mut self, ty: Ty) -> Local {
+        self.types.push(ty);
+        self.types.len() as u32 - 1
+    }
+
+    /// `None` for a type that isn't a vector's.
+    fn lanes(&self, ty: Ty) -> Option<Lanes> {
+        let shape = self.layouts.shape(ty)?;
+        let Kind::Simd(count) = self.layouts.kind(shape) else { return None };
+        let Kind::Scalar(ty) = self.layouts.kind(self.layouts.element(shape)?) else { return None };
+        Some(Lanes { ty, count })
+    }
+
+    fn array(&mut self, lanes: Lanes) -> Array {
+        let known = self.arrays.iter().find(|it| it.0 == lanes).map(|it| it.1);
+        let term = match known {
+            Some(term) => term,
+            None => {
+                let term = self.next_term;
+                self.terms.push(&Term::FixedArray(lanes.ty, lanes.count));
+                self.next_term += 1;
+                self.arrays.push((lanes, term));
+                term
+            }
+        };
+        Array { pointer: self.local(Ty::RawPointer), ty: Ty::Term(term), lanes }
+    }
+
+    fn read(&mut self, operand: Operand, steps: &mut Steps) -> Source {
+        let Operand::Copy(local) = operand else { return Source::Same(operand) };
+        let Some(lanes) = self.lanes(self.types[local as usize]) else { return Source::Same(operand) };
+        let array = self.array(lanes);
+        let whole = self.local(array.ty);
+        steps.arrays.push(array);
+        steps.body.push(&Statement::Vector(whole, VectorOp::ToArray(operand)));
+        let place = Place { pointer: Operand::Copy(array.pointer), ty: array.ty, projections: List::empty() };
+        steps.body.push(&Statement::Store(place, Operand::Copy(whole)));
+        Source::Stored(array)
+    }
+
+    fn read_array(&mut self, operand: Operand, steps: &mut Steps) -> Option<Array> {
+        match self.read(operand, steps) {
+            Source::Stored(array) => Some(array),
+            Source::Same(_) => None,
+        }
+    }
+
+    fn lane(&mut self, source: Source, at: Operand, out: &mut BodyBuf) -> Operand {
+        match source {
+            Source::Same(operand) => operand,
+            Source::Stored(array) => {
+                let local = self.local(array.lanes.ty);
+                let projections = [Projection::Element(at)];
+                let place = Place { pointer: Operand::Copy(array.pointer), ty: array.ty, projections: List::new(&projections) };
+                assign(out, local, Rvalue::Load(place))
+            }
+        }
+    }
+
+    /// Runs what `write` gives for each lane's index.
+    fn each(
+        &mut self,
+        count: u64,
+        out: &mut BodyBuf,
+        write: impl FnOnce(&mut Self, Operand, &mut BodyBuf) -> Option<()>,
+    ) -> Option<()> {
+        let (at, is_last) = (self.local(Ty::Usize), self.local(Ty::Bool));
+        assign(out, at, Rvalue::Operand(index(0)));
+        let mut inner = BodyBuf::new();
+        let test = assign(&mut inner, is_last, Rvalue::Binary(BinaryOp::Eq, Ty::Usize, Operand::Copy(at), index(count)));
+        let mut leave = BodyBuf::new();
+        leave.push(&Statement::Exit(1));
+        inner.push_cond(test, &mut leave, &mut BodyBuf::new());
+        write(self, Operand::Copy(at), &mut inner)?;
+        assign(&mut inner, at, Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), Ty::Usize, Operand::Copy(at), index(1)));
+        inner.push(&Statement::Exit(0));
+        let mut block = BodyBuf::new();
+        block.push_loop(&mut inner);
+        out.push_block(&mut block);
+        Some(())
+    }
+
+    fn write(&mut self, local: Local, op: VectorOp<'_>, out: &mut BodyBuf) -> Option<()> {
+        let mut steps = Steps { arrays: Vec::new(), body: BodyBuf::new() };
+        match op {
+            VectorOp::Fold(op, start, source) => self.fold(local, op, start, source, &mut steps)?,
+            VectorOp::ToBitmask(mask) => self.to_bitmask(local, mask, &mut steps)?,
+            other => {
+                let made = self.lanes(self.types[local as usize])?;
+                let made = self.array(made);
+                steps.arrays.push(made);
+                self.build(made, other, &mut steps)?;
+                let whole = self.local(made.ty);
+                let place = Place { pointer: Operand::Copy(made.pointer), ty: made.ty, projections: List::empty() };
+                let whole = assign(&mut steps.body, whole, Rvalue::Load(place));
+                steps.body.push(&Statement::Vector(local, VectorOp::FromArray(whole)));
+            }
+        }
+        let Steps { arrays, mut body } = steps;
+        for array in arrays.iter() {
+            let mut outer = BodyBuf::new();
+            outer.push_storage(array.pointer, array.ty, &mut body);
+            body = outer;
+        }
+        out.append(&mut body);
+        Some(())
+    }
+
+    fn build(&mut self, made: Array, op: VectorOp<'_>, steps: &mut Steps) -> Option<()> {
+        let count = made.lanes.count;
+        match op {
+            VectorOp::EachLane(value) => {
+                let sources = self.operands(&value, steps)?;
+                self.each(count, &mut steps.body, |writer, at, out| {
+                    let given = writer.computed(&value, &sources, made.lanes.ty, at, out)?;
+                    store(out, made, at, given);
+                    Some(())
+                })
+            }
+            VectorOp::AllOnesIf(test) => {
+                let sources = self.operands(&test, steps)?;
+                let ty = made.lanes.ty;
+                let ones = self.local(ty);
+                let ones = assign(&mut steps.body, ones, Rvalue::Unary(UnaryOp::Not, ty, Operand::Constant(ty, 0)));
+                self.each(count, &mut steps.body, |writer, at, out| {
+                    let holds = writer.computed(&test, &sources, Ty::Bool, at, out)?;
+                    let (mut on_true, mut on_false) = (BodyBuf::new(), BodyBuf::new());
+                    store(&mut on_true, made, at, ones);
+                    store(&mut on_false, made, at, Operand::Constant(ty, 0));
+                    out.push_cond(holds, &mut on_true, &mut on_false);
+                    Some(())
+                })
+            }
+            VectorOp::Select(mask, on_true, on_false) => {
+                let (bits, is_top) = match mask {
+                    Mask::TopBits(it) => (self.read(it, steps), true),
+                    Mask::SetBits(it) => (Source::Same(it), false),
+                    _ => return None,
+                };
+                let (first, second) = (self.read(on_true, steps), self.read(on_false, steps));
+                self.each(count, &mut steps.body, |writer, at, out| {
+                    let holds = if is_top { writer.top_bit(bits, at, out)? } else { writer.bit(bits, at, out)? };
+                    let (mut on_true, mut on_false) = (BodyBuf::new(), BodyBuf::new());
+                    let given = writer.lane(first, at, &mut on_true);
+                    store(&mut on_true, made, at, given);
+                    let given = writer.lane(second, at, &mut on_false);
+                    store(&mut on_false, made, at, given);
+                    out.push_cond(holds, &mut on_true, &mut on_false);
+                    Some(())
+                })
+            }
+            VectorOp::Shuffle(first, second, indices) => {
+                let (first, second) = (self.read_array(first, steps)?, self.read_array(second, steps)?);
+                for (to, from) in indices.enumerate() {
+                    let from = from as u64;
+                    let further = first.lanes.count;
+                    let (array, from) = if from < further { (first, from) } else { (second, from - further) };
+                    let given = self.lane(Source::Stored(array), index(from), &mut steps.body);
+                    store(&mut steps.body, made, index(to as u64), given);
+                }
+                Some(())
+            }
+            VectorOp::Swizzle(None, table, indices) => {
+                let (table, indices) = (self.read_array(table, steps)?, self.read_array(indices, steps)?);
+                self.each(count, &mut steps.body, |writer, at, out| {
+                    let given = writer.lane(Source::Stored(indices), at, out);
+                    let (from, is_inside) = (writer.local(Ty::Usize), writer.local(Ty::Bool));
+                    let from = assign(out, from, Rvalue::TruncatingCast(indices.lanes.ty, Ty::Usize, given));
+                    let end = index(table.lanes.count);
+                    let test = assign(out, is_inside, Rvalue::Binary(BinaryOp::Lt, Ty::Usize, from, end));
+                    let (mut on_true, mut on_false) = (BodyBuf::new(), BodyBuf::new());
+                    let given = writer.lane(Source::Stored(table), from, &mut on_true);
+                    store(&mut on_true, made, at, given);
+                    store(&mut on_false, made, at, Operand::Constant(made.lanes.ty, 0));
+                    out.push_cond(test, &mut on_true, &mut on_false);
+                    Some(())
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The operands of what each lane computes, in order.
+    fn operands(&mut self, value: &Rvalue<'_>, steps: &mut Steps) -> Option<Vec<Source>> {
+        let all: Vec<Operand> = match *value {
+            Rvalue::Operand(a) | Rvalue::Unary(_, _, a) | Rvalue::TruncatingCast(_, _, a) => vec![a],
+            Rvalue::Binary(_, _, a, b) => vec![a, b],
+            Rvalue::MulAdd(_, _, a, b, c) => vec![a, b, c],
+            _ => return None,
+        };
+        Some(all.iter().map(|it| self.read(*it, steps)).collect())
+    }
+
+    fn computed(
+        &mut self,
+        value: &Rvalue<'_>,
+        sources: &[Source],
+        made: Ty,
+        at: Operand,
+        out: &mut BodyBuf,
+    ) -> Option<Operand> {
+        let given: Vec<Operand> = sources.iter().map(|it| self.lane(*it, at, out)).collect();
+        let value = match *value {
+            Rvalue::Operand(_) => return Some(given[0]),
+            Rvalue::Unary(op, ty, _) => Rvalue::Unary(op, ty, given[0]),
+            Rvalue::TruncatingCast(from, to, _) => Rvalue::TruncatingCast(from, to, given[0]),
+            Rvalue::Binary(op, ty, ..) => Rvalue::Binary(op, ty, given[0], given[1]),
+            Rvalue::MulAdd(mode, ty, ..) => Rvalue::MulAdd(mode, ty, given[0], given[1], given[2]),
+            _ => return None,
+        };
+        let local = self.local(made);
+        Some(assign(out, local, value))
+    }
+
+    fn top_bit(&mut self, source: Source, at: Operand, out: &mut BodyBuf) -> Option<Operand> {
+        let Source::Stored(array) = source else { return None };
+        let ty = array.lanes.ty;
+        let last = bits_of(ty)? - 1;
+        let given = self.lane(source, at, out);
+        let (shifted, holds) = (self.local(ty), self.local(Ty::Bool));
+        let count = Operand::Constant(ty, last as u64);
+        let shifted = assign(out, shifted, Rvalue::Binary(BinaryOp::Shr(Mode::Wrapping), ty, given, count));
+        Some(assign(out, holds, Rvalue::Binary(BinaryOp::Ne, ty, shifted, Operand::Constant(ty, 0))))
+    }
+
+    /// The lane's bit of an unsigned integer of at most 64 bits.
+    fn bit(&mut self, source: Source, at: Operand, out: &mut BodyBuf) -> Option<Operand> {
+        let Source::Same(bits) = source else { return None };
+        let ty = match bits {
+            Operand::Copy(local) => self.types[local as usize],
+            Operand::Constant(ty, _) => ty,
+            Operand::WideConstant(..) => return None,
+        };
+        let long = Ty::Int(IntTy::U64);
+        let (whole, count) = (self.local(long), self.local(long));
+        let whole = assign(out, whole, Rvalue::TruncatingCast(ty, long, bits));
+        let count = assign(out, count, Rvalue::TruncatingCast(Ty::Usize, long, at));
+        let (shifted, low, holds) = (self.local(long), self.local(long), self.local(Ty::Bool));
+        let shifted = assign(out, shifted, Rvalue::Binary(BinaryOp::Shr(Mode::Wrapping), long, whole, count));
+        let low = assign(out, low, Rvalue::Binary(BinaryOp::BitAnd, long, shifted, Operand::Constant(long, 1)));
+        Some(assign(out, holds, Rvalue::Binary(BinaryOp::Ne, long, low, Operand::Constant(long, 0))))
+    }
+
+    fn fold(&mut self, local: Local, op: BinaryOp, start: Operand, source: Operand, steps: &mut Steps) -> Option<()> {
+        let source = self.read_array(source, steps)?;
+        // The start may be the local itself.
+        let ty = source.lanes.ty;
+        let total = self.local(ty);
+        assign(&mut steps.body, total, Rvalue::Operand(start));
+        self.each(source.lanes.count, &mut steps.body, |writer, at, out| {
+            let given = writer.lane(Source::Stored(source), at, out);
+            assign(out, total, Rvalue::Binary(op, ty, Operand::Copy(total), given));
+            Some(())
+        })?;
+        assign(&mut steps.body, local, Rvalue::Operand(Operand::Copy(total)));
+        Some(())
+    }
+
+    fn to_bitmask(&mut self, local: Local, mask: Operand, steps: &mut Steps) -> Option<()> {
+        let mask = self.read_array(mask, steps)?;
+        let long = Ty::Int(IntTy::U64);
+        let total = self.local(long);
+        assign(&mut steps.body, total, Rvalue::Operand(Operand::Constant(long, 0)));
+        self.each(mask.lanes.count, &mut steps.body, |writer, at, out| {
+            let holds = writer.top_bit(Source::Stored(mask), at, out)?;
+            let (count, bit) = (writer.local(long), writer.local(long));
+            let mut on_true = BodyBuf::new();
+            let count = assign(&mut on_true, count, Rvalue::TruncatingCast(Ty::Usize, long, at));
+            let one = Operand::Constant(long, 1);
+            let bit = assign(&mut on_true, bit, Rvalue::Binary(BinaryOp::Shl(Mode::Wrapping), long, one, count));
+            assign(&mut on_true, total, Rvalue::Binary(BinaryOp::BitOr, long, Operand::Copy(total), bit));
+            out.push_cond(holds, &mut on_true, &mut BodyBuf::new());
+            Some(())
+        })?;
+        assign(&mut steps.body, local, Rvalue::Operand(Operand::Copy(total)));
+        Some(())
+    }
+}

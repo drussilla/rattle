@@ -1,0 +1,69 @@
+//! What the program puts behind each `dyn`, and which traits' ones it opens.
+//!
+//! Opening a `dyn` gives code the type that it hides. That code gets a copy for each witness that some table of the
+//! program is for. Only code shows which tables there are, and a copy may need more of them. So a build that opens
+//! a trait's `dyn` starts again if it has found another witness of that trait.
+
+use base::ItemId;
+use specializer::Hidden as Witness;
+use std::collections::HashMap;
+
+/// The witnesses with a table.
+#[derive(Drop)]
+pub struct Hidden {
+    found: HashMap<ItemId, Vec<Witness>>,
+    /// How many of a trait's witnesses the code knows, by what it calls for any other.
+    known: HashMap<ItemId, (ItemId, usize)>,
+    /// The traits whose `dyn` this build opens.
+    opened: Vec<ItemId>,
+}
+
+impl Hidden {
+    pub fn new() -> Hidden {
+        Hidden { found: HashMap::new(), known: HashMap::new(), opened: Vec::new() }
+    }
+
+    pub fn witnesses(&self, trait_id: ItemId) -> &[Witness] {
+        self.found.get(&trait_id).map_or(&[], |it| it.as_slice())
+    }
+
+    pub fn add(&mut self, trait_id: ItemId, witness: Witness) {
+        let all = self.found.entry(trait_id).or_insert_with(Vec::new);
+        if !all.iter().any(|it| it.terms.is_same(&witness.terms)) {
+            all.push(witness);
+        }
+    }
+
+    /// The function that code calls for a table that it doesn't know. No unit has it.
+    pub fn unknown(&mut self, trait_id: ItemId) -> ItemId {
+        let id = trait_id.child("a table that isn't known");
+        let count = self.witnesses(trait_id).len();
+        self.known.insert(id, (trait_id, count));
+        id
+    }
+
+    /// Whether it is one of those functions. Then this build opens that trait's `dyn`.
+    pub fn open(&mut self, id: ItemId) -> bool {
+        let Some((trait_id, _)) = self.known.get(&id).copied() else { return false };
+        self.opened.push(trait_id);
+        true
+    }
+
+    /// Whether the code lacks a witness that it may meet.
+    pub fn is_lacking(&self) -> bool {
+        self.known.values().any(|(trait_id, count)| {
+            self.opened.contains(trait_id) && self.witnesses(*trait_id).len() > *count
+        })
+    }
+
+    /// Whether code has copies for some.
+    pub fn is_any_known(&self) -> bool {
+        self.known.values().any(|(_, count)| *count > 0)
+    }
+
+    /// Before the next build. The witnesses stay.
+    pub fn restart(&mut self) {
+        self.known.clear();
+        self.opened.clear();
+    }
+}

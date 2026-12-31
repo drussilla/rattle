@@ -149,23 +149,23 @@ The copy is made as in part 1.
 
 ### What it compiles
 
-Everything in the compiler and its library, and any other program that the
-quick generator takes. That is less than `mir-native` took. A program doesn't
-build if it reaches one of these:
+Everything that the compiler writes, except for these:
 
-- opening a `dyn` that hides a type, as upcasting does (`with_witness`);
-- an operation on lanes that quick's README lists as declined, or a vector of
-  over 128 bytes;
-- one of the rarer operations: some on 128 bits, funnel shifts, products without
-  carries, and atomic updates other than sums. The library makes its other
-  updates from compare-and-swap, so those work;
-- a variable of over 1 MiB, or a function with over 2 MiB of them;
-- a function that resumes, unless the specializer makes it a plain one.
+- types that nest without end while the program runs;
+- a function with over 65,536 copies of what it does with the types that `dyn`s
+  hide;
+- a value of over 16 MiB, or a function with over 64 MiB of variables;
+- a function that resumes, unless the specializer makes it a plain one;
+- an executable of over 2 GiB.
 
 The error names each such function and says why.
 
-None of the compiler's 42 crates opens a `dyn`. These can be added later, one
-at a time.
+MIR has more than the compiler writes, such as funnel shifts, products without
+carries, and loads of some lanes. Those are refused too, where the quick
+generator has no code for them.
+
+`Design-Gaps.md` has how the back end compiles what the quick generator
+declines.
 
 ### Decisions
 
@@ -244,8 +244,11 @@ at a time.
    program from `mir-native` or `rustc`, and is kept beside it.
 4. **Generated programs.** Upstream's generator of random programs
    (`codegen/baseline/tests/programs`), run in the compiler's interpreter and as
-   ARM64 code. The test has 320. In one run of 2,130, 1,995 were built and none
-   differed.
+   ARM64 code. The test has 480, of which 418 are built. In one run of 2,000, 1,877
+   were built and none differed. The others have variables that are too large.
+   In one of 1,000, of which a quarter can open `dyn`s inside of each other, 795
+   were built and none differed. The generator writes MIR that the compiler
+   doesn't, so more of those are refused.
 5. **Threads.** Atomic counters, a mutex and message passing under load. These
    can only show an error, not rule one out.
 6. **The compiler.** `rattle-build`, built by the new back end, has to write the

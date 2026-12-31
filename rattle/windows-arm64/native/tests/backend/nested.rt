@@ -1,0 +1,79 @@
+//! Bodies that open many `dyn`s, whose hidden values live side by side to the end. Each more multiplies the ways
+//! through the function by four, but not its code.
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+trait Twin {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>);
+    fn twin(self: Box<Self>) -> [Box<Self>; 2];
+    fn low(&self) -> u32;
+}
+
+struct Kept<const N: usize>([u16; N], &'static str);
+
+impl<const N: usize> Drop for Kept<N> {
+    fn drop(&mut self) { print!("{}{} ", self.1, N); }
+}
+
+impl<const N: usize> Twin for Kept<N> {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>) { (N as u32, if N == 3 { None } else { Some(self) }) }
+    fn twin(self: Box<Self>) -> [Box<Self>; 2] { let other = Kept([7; N], "t"); [self, Box::new(other)] }
+    fn low(&self) -> u32 { self.0.iter().map(|it| *it as u32).sum::<u32>() }
+}
+
+#[inline(never)]
+fn made(i: usize, name: &'static str) -> Box<dyn Twin> {
+    match i % 4 {
+        0 => Box::new(Kept([1u16; 1], name)),
+        1 => Box::new(Kept([2u16; 2], name)),
+        2 => Box::new(Kept([3u16; 3], name)),
+        _ => Box::new(Kept([4u16; 40], name)),
+    }
+}
+
+// All are dropped at the end, the last first.
+#[inline(never)]
+fn many(i: usize) -> u32 {
+    let (a, first) = made(i, "a").both();
+    let (b, second) = made(i + 1, "b").both();
+    let (c, third) = made(i + 2, "c").both();
+    let (d, fourth) = made(i + 3, "d").both();
+    let (e, fifth) = made(i + a as usize, "e").both();
+    let (f, sixth) = made(i + b as usize, "f").both();
+    let (g, seventh) = made(i + c as usize, "g").both();
+    let (h, eighth) = made(i + d as usize, "h").both();
+    let low = [
+        first.as_ref().map_or(0, |it| it.low()), second.as_ref().map_or(0, |it| it.low()),
+        third.as_ref().map_or(0, |it| it.low()), fourth.as_ref().map_or(0, |it| it.low()),
+        fifth.as_ref().map_or(0, |it| it.low()), sixth.as_ref().map_or(0, |it| it.low()),
+        seventh.as_ref().map_or(0, |it| it.low()), eighth.as_ref().map_or(0, |it| it.low()),
+    ];
+    if low[7] == 6 { return 0; }
+    low.iter().fold(a + b + c + d + e + f + g + h, |sum, it| sum * 3 + it)
+}
+
+// Values of two hidden types at once, in loops that are left early.
+#[inline(never)]
+fn pairs(count: usize) -> u32 {
+    let mut total = 0;
+    'outer: for i in 0..count {
+        let [x, y] = made(i, "x").twin();
+        for j in 0..count {
+            let (n, it) = made(j, "y").both();
+            let pair = (it, &y, [x.low(); 2]);
+            if let Some(own) = &pair.0 { total += own.low() * pair.1.low() + pair.2[1]; }
+            if i == 2 && n == 2 { continue 'outer; }
+            if total > 100_000 { break 'outer; }
+        }
+        total += n_of(x) + y.low();
+    }
+    total
+}
+
+fn n_of(it: Box<impl Twin>) -> u32 { it.low() }
+
+fn main() {
+    for i in 0..4 { println!("= {}", many(black_box(i))); }
+    for count in 1..5 { println!("= {}", pairs(black_box(count))); }
+}

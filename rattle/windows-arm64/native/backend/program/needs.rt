@@ -1,0 +1,61 @@
+//! Which trait a witness has to be of, by what code does with it.
+//!
+//! A `Box<dyn Trait>` has a bundle for a table: one witness for `Drop` and one of the trait. All bundles of so many
+//! witnesses have the same id, so an opening only shows in its uses which traits it is for.
+
+use base::ItemId;
+use mir::{AllStatements, Body, FunctionRef, GenericArg, PackedFunction, Rvalue, Statement, TermIndex};
+use std::collections::HashMap;
+
+#[derive(Drop)]
+pub struct Needs<'a> {
+    functions: HashMap<ItemId, &'a PackedFunction>,
+    /// By a function and the number of its parameter.
+    found: HashMap<(ItemId, u32), Option<ItemId>>,
+}
+
+impl<'a> Needs<'a> {
+    pub fn new(functions: HashMap<ItemId, &'a PackedFunction>) -> Needs<'a> {
+        Needs { functions, found: HashMap::new() }
+    }
+
+    /// The trait whose methods code calls on this term. `None` if it calls none, or none that this finds.
+    pub fn trait_of(&mut self, body: &Body<'_>, term: TermIndex) -> Option<ItemId> {
+        for statement in AllStatements::new(body.clone()) {
+            let callee = match statement {
+                Statement::Call(_, callee, _) | Statement::Assign(_, Rvalue::FunctionPointer(callee)) => callee,
+                Statement::ReadConstant(_, GenericArg::Known(it), trait_id, _) if it == term => return Some(trait_id),
+                _ => continue,
+            };
+            match callee {
+                FunctionRef::Method(GenericArg::Known(it), trait_id, _, _) if it == term => return Some(trait_id),
+                FunctionRef::Function(id, arguments) => {
+                    let mut index = 0;
+                    for it in arguments {
+                        if it == GenericArg::Known(term) {
+                            let found = self.of_parameter(id, index);
+                            if found.is_some() {
+                                return found;
+                            }
+                        }
+                        index += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn of_parameter(&mut self, id: ItemId, index: u32) -> Option<ItemId> {
+        if let Some(found) = self.found.get(&(id, index)) {
+            return *found;
+        }
+        // For a function that calls itself.
+        self.found.insert((id, index), None);
+        let function: &'a PackedFunction = *self.functions.get(&id)?;
+        let found = self.trait_of(&function.get().body, index);
+        self.found.insert((id, index), found);
+        found
+    }
+}

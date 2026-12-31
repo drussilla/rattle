@@ -1,0 +1,46 @@
+//! One value that holds what sixteen `dyn`s hide has a type for each of 4^16 ways through the function.
+#![dialect(Rust)]
+
+trait Twin {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>);
+}
+
+struct Kept<const N: usize>([u16; N]);
+
+impl<const N: usize> Twin for Kept<N> {
+    fn both(self: Box<Self>) -> (u32, Option<Box<Self>>) { (N as u32, if N == 3 { None } else { Some(self) }) }
+}
+
+#[inline(never)]
+fn made(i: usize) -> Box<dyn Twin> {
+    match i % 4 {
+        0 => Box::new(Kept([1u16; 1])),
+        1 => Box::new(Kept([2u16; 2])),
+        2 => Box::new(Kept([3u16; 3])),
+        _ => Box::new(Kept([4u16; 40])),
+    }
+}
+
+#[inline(never)]
+fn crowd(i: usize) -> usize {
+    let (_, v0) = made(i + 0).both();
+    let (_, v1) = made(i + 1).both();
+    let (_, v2) = made(i + 2).both();
+    let (_, v3) = made(i + 3).both();
+    let (_, v4) = made(i + 4).both();
+    let (_, v5) = made(i + 5).both();
+    let (_, v6) = made(i + 6).both();
+    let (_, v7) = made(i + 7).both();
+    let (_, v8) = made(i + 8).both();
+    let (_, v9) = made(i + 9).both();
+    let (_, v10) = made(i + 10).both();
+    let (_, v11) = made(i + 11).both();
+    let (_, v12) = made(i + 12).both();
+    let (_, v13) = made(i + 13).both();
+    let (_, v14) = made(i + 14).both();
+    let (_, v15) = made(i + 15).both();
+    let all = ((v0, v1, v2, v3), (v4, v5, v6, v7), (v8, v9, v10, v11), (v12, v13, v14, v15));
+    std::mem::size_of_val(std::hint::black_box(&all))
+}
+
+fn main() { println!("{}", crowd(std::hint::black_box(1))); }
